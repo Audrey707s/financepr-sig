@@ -1,0 +1,1763 @@
+"use client";
+
+import React, {
+  createContext,
+  useContext,
+  useMemo,
+  useState,
+  useCallback,
+  useEffect,
+} from "react";
+import { runCalculationEngine } from "@/lib/engine/calculationEngine";
+import {
+  SCENARIO_PROG_2026_ID,
+  SCENARIO_RKAP_2027_ID,
+  SEED_ASSET_MODULES_2026,
+  SEED_ASSUMPTIONS,
+  SEED_AUDIT_LOGS,
+  SEED_COA_ACCOUNTS,
+  SEED_EXPORT_LOGS,
+  SEED_LINE_ITEMS_PROG_2026,
+  SEED_LINE_ITEMS_RKAP_2027,
+  SEED_LOAN_DRAWDOWNS_PROG_2026,
+  SEED_LOAN_DRAWDOWNS_RKAP_2027,
+  SEED_LOAN_FACILITIES_PROG_2026,
+  SEED_LOAN_FACILITIES_RKAP_2027,
+  SEED_OPENING_BALANCES_PROG_2026,
+  SEED_OPENING_BALANCES_RKAP_2027,
+  SEED_PAYROLL_GROUPS_2026,
+  SEED_PAYROLL_GROUPS_2027,
+  SEED_PROFILES,
+  SEED_SCENARIOS,
+} from "@/lib/data/seedData";
+import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
+import type {
+  AssetModule,
+  AssumptionItem,
+  AuditLogEntry,
+  CalculationEngineInput,
+  CalculationEngineOutput,
+  CoaAccount,
+  ExportLogEntry,
+  FiscalScenario,
+  LineItem,
+  LoanDrawdown,
+  LoanFacility,
+  OpeningBalance,
+  PayrollGroup,
+  ProjectionMethod,
+  UserProfile,
+  UserRole,
+  WhatIfAdjustments,
+} from "@/lib/types/finance";
+import { MONTH_FULL_NAMES } from "@/lib/types/finance";
+
+export interface RealisasiImportResult {
+  ok: boolean;
+  updatedCount: number;
+  lockedThroughMonth: number;
+  newlyImportedMonths: number[]; // 1-based month numbers
+  ignoredLockedDiffCells: number;
+  ignoredSamples: Array<{
+    item_name: string;
+    month: number;
+    existingVal: number;
+    fileVal: number;
+  }>;
+  message: string;
+}
+
+const LOCAL_PERSIST_KEY = "financepr_prog_state_v2";
+
+function computeInitialExistingShlPrincipal(
+  facilities: LoanFacility[],
+  drawdowns: LoanDrawdown[],
+  scenario: FiscalScenario
+): number {
+  const existingSum = facilities
+    .filter((f) => f.facility_type === "SHL" && f.is_existing)
+    .reduce((s, f) => s + Math.max(0, f.principal), 0);
+  if (scenario.type !== "PROGNOSA") return existingSum;
+  const nonExistingIds = new Set(
+    facilities.filter((f) => f.facility_type === "SHL" && !f.is_existing).map((f) => f.id)
+  );
+  const preCutoffSum = drawdowns
+    .filter((d) => nonExistingIds.has(d.facility_id) && d.month <= scenario.cutoff_month)
+    .reduce((s, d) => s + Math.max(0, d.amount), 0);
+  return existingSum + preCutoffSum;
+}
+
+interface FinanceContextValue {
+  supabaseConnected: boolean;
+  authLoading: boolean;
+  profileMissing: boolean;
+  profileErrorDetail: string | null;
+  currentUser: UserProfile;
+  setCurrentUserRole: (role: UserRole) => void;
+  signOut: () => Promise<void>;
+  refreshSupabaseData: () => Promise<void>;
+
+  profiles: UserProfile[];
+  updateUserRole: (userId: string, role: UserRole) => void;
+  toggleUserActive: (userId: string) => void;
+
+  scenarios: FiscalScenario[];
+  activeScenarioId: string;
+  setActiveScenarioId: (id: string) => void;
+  activeScenario: FiscalScenario;
+
+  prog2026Result: CalculationEngineOutput;
+  rkap2027Result: CalculationEngineOutput;
+  progEngineInput: CalculationEngineInput;
+  rkapEngineInput: CalculationEngineInput;
+  activeResult: CalculationEngineOutput;
+  activeEngineInput: CalculationEngineInput;
+
+  coaAccounts: CoaAccount[];
+  addOrUpdateCoa: (acc: CoaAccount) => void;
+
+  activeLineItems: LineItem[];
+  updateCutoffMonth: (month: number) => void;
+  toggleWithShl: (withShl: boolean) => void;
+  updateLineItemCell: (lineItemId: string, monthIndex: number, amount: number) => void;
+  updateLineItemMethod: (
+    lineItemId: string,
+    method: ProjectionMethod,
+    factor?: number,
+    cashLag?: number
+  ) => void;
+  applyImportedRealisasi: (
+    rows: Array<{ account_code: string; item_name: string; monthly: number[] }>
+  ) => RealisasiImportResult;
+  lockedActualThroughMonth: number;
+
+  // Setup & Lock Anggaran Tahunan (terpisah dari Impor Realisasi)
+  isBudgetLocked: boolean;
+  toggleBudgetLock: (locked: boolean) => void;
+  updateLineItemAnnualBudget: (lineItemId: string, annualBudget: number) => void;
+  applyImportedBudgets: (
+    rows: Array<{ account_code: string; item_name: string; annual_budget: number }>
+  ) => { updatedCount: number };
+
+  // Tarik Otomatis dari RKAP Final ke Prognosa Tahun Tersebut
+  createOrSyncPrognosaFromFinalRkap: (
+    rkapScenarioId: string
+  ) => { ok: boolean; message: string; scenarioId?: string; itemCount?: number };
+
+  whatIf: WhatIfAdjustments;
+  setWhatIf: (w: WhatIfAdjustments) => void;
+  commitWhatIfToRkapDraft: () => void;
+
+  assumptions: AssumptionItem[];
+  loanFacilities: LoanFacility[];
+  loanDrawdowns: LoanDrawdown[];
+  payrollGroups: PayrollGroup[];
+  assetModules: AssetModule[];
+  updateLoanFacilityRate: (facilityId: string, annualRate: number) => void;
+  updateLoanFacilityPrincipal: (facilityId: string, principal: number) => void;
+  addLoanFacility: (facility: Omit<LoanFacility, "id" | "scenario_id">) => void;
+  deleteLoanFacility: (facilityId: string) => void;
+  updateLoanDrawdown: (facilityId: string, month: number, amount: number) => void;
+  resetLoanFacilitiesToDefault: () => void;
+  updatePayrollBaseSalary: (payrollId: string, baseSalary: number) => void;
+  updatePayrollField: (
+    payrollId: string,
+    field: "base_salary" | "allowance" | "tax_rate" | "jamsostek_rate",
+    value: number
+  ) => void;
+  updateAssetModuleAmount: (moduleId: string, amount: number) => void;
+  updateAssetModulePercentage: (moduleId: string, percentage: number) => void;
+  updateAssetModuleEconomicImpact: (moduleId: string, economicImpact: number) => void;
+
+  finalizeActiveScenario: () => Promise<{ ok: boolean; message: string }>;
+  unlockScenario: (scenarioId: string, reason: string) => Promise<{ ok: boolean; message: string }>;
+  recordExportLog: (entry: Omit<ExportLogEntry, "id" | "created_at">) => void;
+
+  auditLogs: AuditLogEntry[];
+  exportLogs: ExportLogEntry[];
+  canEditActiveScenario: boolean;
+  canExport: boolean;
+  isAdmin: boolean;
+}
+
+const FinanceContext = createContext<FinanceContextValue | null>(null);
+
+const FALLBACK_GUEST_USER: UserProfile = {
+  id: "unauthenticated",
+  name: "Memuat Akun...",
+  email: "",
+  role: "SPECTATOR",
+  is_active: true,
+};
+
+function withDefaultBudgetMeta(sc: FiscalScenario): FiscalScenario {
+  if (sc.type === "PROGNOSA") {
+    const defaultLockedThrough =
+      sc.id === SCENARIO_PROG_2026_ID ? 8 : (sc.locked_actual_through_month ?? 0);
+    return {
+      ...sc,
+      budget_locked: sc.budget_locked ?? true,
+      budget_source_label: sc.budget_source_label ?? `RKAP ${sc.year} (Anggaran Awal Tahun)`,
+      locked_actual_through_month: sc.locked_actual_through_month ?? defaultLockedThrough,
+    };
+  }
+  return {
+    ...sc,
+    budget_locked: sc.budget_locked ?? false,
+    budget_source_label: sc.budget_source_label ?? null,
+    locked_actual_through_month: 0,
+  };
+}
+
+/**
+ * Matches imported rows to line items safely:
+ * 1) Exact match on account_code (debit_account) + item_name (case-insensitive)
+ * 2) Fallback to account_code ONLY if debit_account is unique among line items,
+ *    preventing shared GL accounts (e.g. 63110001, 64220009, 11120000) from overwriting siblings.
+ */
+function findMatchingImportRow<T extends { account_code: string; item_name: string }>(
+  item: LineItem,
+  rows: T[],
+  debitAccountCounts: Map<string, number>
+): T | undefined {
+  if (!item.debit_account) return undefined;
+  const itemNameNorm = item.item_name.toLowerCase().trim();
+  const exact = rows.find(
+    (r) =>
+      r.account_code === item.debit_account &&
+      r.item_name.toLowerCase().trim() === itemNameNorm
+  );
+  if (exact) return exact;
+
+  if ((debitAccountCounts.get(item.debit_account) ?? 0) === 1) {
+    return rows.find((r) => r.account_code === item.debit_account);
+  }
+  return undefined;
+}
+
+export function FinanceProvider({ children }: { children: React.ReactNode }) {
+  const supabaseConnected = isSupabaseConfigured();
+
+  const [authLoading, setAuthLoading] = useState<boolean>(supabaseConnected);
+  const [profileMissing, setProfileMissing] = useState<boolean>(false);
+  const [profileErrorDetail, setProfileErrorDetail] = useState<string | null>(null);
+
+  const [profiles, setProfiles] = useState<UserProfile[]>(
+    supabaseConnected ? [] : SEED_PROFILES
+  );
+  const [currentUserId, setCurrentUserId] = useState<string>(
+    supabaseConnected ? "" : SEED_PROFILES[0].id
+  );
+  const [authUserFallback, setAuthUserFallback] = useState<UserProfile | null>(null);
+
+  const [scenarios, setScenarios] = useState<FiscalScenario[]>(() =>
+    SEED_SCENARIOS.map(withDefaultBudgetMeta)
+  );
+  const [activeScenarioId, setActiveScenarioId] = useState<string>(SCENARIO_PROG_2026_ID);
+
+  const [coaAccounts, setCoaAccounts] = useState<CoaAccount[]>(SEED_COA_ACCOUNTS);
+
+  // Per-scenario stores so multiple PROGNOSA/RKAP years work cleanly (e.g. Prognosa 2026 + Prognosa 2027)
+  const [lineItemsByScenario, setLineItemsByScenario] = useState<Record<string, LineItem[]>>({
+    [SCENARIO_PROG_2026_ID]: SEED_LINE_ITEMS_PROG_2026,
+    [SCENARIO_RKAP_2027_ID]: SEED_LINE_ITEMS_RKAP_2027,
+  });
+  const [facilitiesByScenario, setFacilitiesByScenario] = useState<Record<string, LoanFacility[]>>({
+    [SCENARIO_PROG_2026_ID]: SEED_LOAN_FACILITIES_PROG_2026,
+    [SCENARIO_RKAP_2027_ID]: SEED_LOAN_FACILITIES_RKAP_2027,
+  });
+  const [drawdownsByScenario, setDrawdownsByScenario] = useState<Record<string, LoanDrawdown[]>>({
+    [SCENARIO_PROG_2026_ID]: SEED_LOAN_DRAWDOWNS_PROG_2026,
+    [SCENARIO_RKAP_2027_ID]: SEED_LOAN_DRAWDOWNS_RKAP_2027,
+  });
+  const [payrollByScenario, setPayrollByScenario] = useState<Record<string, PayrollGroup[]>>({
+    [SCENARIO_PROG_2026_ID]: SEED_PAYROLL_GROUPS_2026,
+    [SCENARIO_RKAP_2027_ID]: SEED_PAYROLL_GROUPS_2027,
+  });
+  const [openingBalancesByScenario, setOpeningBalancesByScenario] = useState<
+    Record<string, OpeningBalance[]>
+  >({
+    [SCENARIO_PROG_2026_ID]: SEED_OPENING_BALANCES_PROG_2026,
+    [SCENARIO_RKAP_2027_ID]: SEED_OPENING_BALANCES_RKAP_2027,
+  });
+  const [beginningCashByScenario, setBeginningCashByScenario] = useState<Record<string, number>>({
+    [SCENARIO_PROG_2026_ID]: 301_000_000,
+    [SCENARIO_RKAP_2027_ID]: 12_194_555,
+  });
+
+  const [assetModules, setAssetModules] = useState<AssetModule[]>(SEED_ASSET_MODULES_2026);
+  const [assumptions, setAssumptions] = useState<AssumptionItem[]>(SEED_ASSUMPTIONS);
+
+  const [whatIf, setWhatIf] = useState<WhatIfAdjustments>({});
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(
+    supabaseConnected ? [] : SEED_AUDIT_LOGS
+  );
+  const [exportLogs, setExportLogs] = useState<ExportLogEntry[]>(
+    supabaseConnected ? [] : SEED_EXPORT_LOGS
+  );
+  const [hydratedLocal, setHydratedLocal] = useState(false);
+
+  // Hydrate persisted state from localStorage so edits & locked months survive refreshes
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(LOCAL_PERSIST_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          lineItemsByScenario?: Record<string, LineItem[]>;
+          facilitiesByScenario?: Record<string, LoanFacility[]>;
+          drawdownsByScenario?: Record<string, LoanDrawdown[]>;
+          payrollByScenario?: Record<string, PayrollGroup[]>;
+          assetModules?: AssetModule[];
+          scenarioMeta?: Record<
+            string,
+            {
+              budget_locked?: boolean;
+              budget_source_label?: string | null;
+              locked_actual_through_month?: number;
+            }
+          >;
+        };
+        if (parsed.lineItemsByScenario && typeof parsed.lineItemsByScenario === "object") {
+          setLineItemsByScenario((prev) => ({
+            ...prev,
+            ...parsed.lineItemsByScenario,
+          }));
+        }
+        if (parsed.facilitiesByScenario && typeof parsed.facilitiesByScenario === "object") {
+          setFacilitiesByScenario((prev) => ({
+            ...prev,
+            ...parsed.facilitiesByScenario,
+          }));
+        }
+        if (parsed.drawdownsByScenario && typeof parsed.drawdownsByScenario === "object") {
+          setDrawdownsByScenario((prev) => ({
+            ...prev,
+            ...parsed.drawdownsByScenario,
+          }));
+        }
+        if (parsed.payrollByScenario && typeof parsed.payrollByScenario === "object") {
+          setPayrollByScenario((prev) => ({
+            ...prev,
+            ...parsed.payrollByScenario,
+          }));
+        }
+        if (Array.isArray(parsed.assetModules) && parsed.assetModules.length > 0) {
+          setAssetModules(parsed.assetModules);
+        }
+        if (parsed.scenarioMeta && typeof parsed.scenarioMeta === "object") {
+          setScenarios((prev) =>
+            prev.map((sc) => {
+              const meta = parsed.scenarioMeta?.[sc.id];
+              if (!meta) return sc;
+              return {
+                ...sc,
+                budget_locked: meta.budget_locked ?? sc.budget_locked,
+                budget_source_label: meta.budget_source_label ?? sc.budget_source_label,
+                locked_actual_through_month:
+                  meta.locked_actual_through_month ?? sc.locked_actual_through_month,
+              };
+            })
+          );
+        }
+      }
+    } catch {
+      // ignore storage errors
+    } finally {
+      setHydratedLocal(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hydratedLocal) return;
+    try {
+      const scenarioMeta: Record<
+        string,
+        {
+          budget_locked?: boolean;
+          budget_source_label?: string | null;
+          locked_actual_through_month?: number;
+        }
+      > = {};
+      for (const sc of scenarios) {
+        scenarioMeta[sc.id] = {
+          budget_locked: sc.budget_locked,
+          budget_source_label: sc.budget_source_label,
+          locked_actual_through_month: sc.locked_actual_through_month,
+        };
+      }
+      window.localStorage.setItem(
+        LOCAL_PERSIST_KEY,
+        JSON.stringify({
+          lineItemsByScenario,
+          facilitiesByScenario,
+          drawdownsByScenario,
+          payrollByScenario,
+          assetModules,
+          scenarioMeta,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    hydratedLocal,
+    lineItemsByScenario,
+    facilitiesByScenario,
+    drawdownsByScenario,
+    payrollByScenario,
+    assetModules,
+    scenarios,
+  ]);
+
+  // Hydrate live data from Supabase (financepr-sig)
+  const refreshSupabaseData = useCallback(async () => {
+    if (!supabaseConnected) return;
+    const supabase = createClient();
+    if (!supabase) return;
+
+    setAuthLoading(true);
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (!user) {
+        setProfiles([]);
+        setCurrentUserId("");
+        setAuthUserFallback(null);
+        setProfileMissing(false);
+        return;
+      }
+
+      // 1. Load own profile
+      const { data: ownProfile, error: ownProfileErr } = await supabase
+        .from("profiles")
+        .select("id, name, email, role, is_active")
+        .eq("id", user.id)
+        .maybeSingle();
+
+      if (ownProfileErr) {
+        console.warn("Warning reading public.profiles:", ownProfileErr.code, ownProfileErr.message);
+        setProfileErrorDetail(`${ownProfileErr.code ?? "ERR"}: ${ownProfileErr.message}`);
+      } else {
+        setProfileErrorDetail(null);
+      }
+
+      if (ownProfile) {
+        setProfileMissing(false);
+        setCurrentUserId(ownProfile.id);
+        setAuthUserFallback(ownProfile as UserProfile);
+
+        if (ownProfile.role === "ADMIN") {
+          const { data: allProfiles } = await supabase
+            .from("profiles")
+            .select("id, name, email, role, is_active")
+            .order("created_at", { ascending: true });
+          if (allProfiles && allProfiles.length > 0) {
+            setProfiles(allProfiles as UserProfile[]);
+          } else {
+            setProfiles([ownProfile as UserProfile]);
+          }
+        } else {
+          setProfiles([ownProfile as UserProfile]);
+        }
+      } else {
+        setProfileMissing(true);
+        const fallback: UserProfile = {
+          id: user.id,
+          name: (user.user_metadata?.name as string) || user.email?.split("@")[0] || "Pengguna",
+          email: user.email || "",
+          role: "SPECTATOR",
+          is_active: false,
+        };
+        setCurrentUserId(user.id);
+        setAuthUserFallback(fallback);
+        setProfiles([fallback]);
+      }
+
+      // 2. Load scenarios, COA, audit_logs, export_logs in parallel
+      const [scRes, coaRes, audRes, expRes] = await Promise.all([
+        supabase
+          .from("fiscal_scenarios")
+          .select("*")
+          .order("year", { ascending: true }),
+        supabase
+          .from("coa_accounts")
+          .select("account_code, account_name, statement_type, report_line, normal_balance, is_active")
+          .order("account_code", { ascending: true }),
+        supabase
+          .from("audit_logs")
+          .select("id, actor_id, actor_name, action, object, old_value, new_value, reason, created_at")
+          .order("created_at", { ascending: false })
+          .limit(100),
+        supabase
+          .from("export_logs")
+          .select("id, scenario_id, export_type, file_name, storage_path, sheets_included, created_by_name, created_at")
+          .order("created_at", { ascending: false })
+          .limit(50),
+      ]);
+
+      if (scRes.data && scRes.data.length > 0) {
+        const dbScenarios = scRes.data as FiscalScenario[];
+        setScenarios((prev) => {
+          const prevById = new Map(prev.map((s) => [s.id, s]));
+          const dbIds = new Set(dbScenarios.map((s) => s.id));
+          const mergedDb = dbScenarios.map((dbSc) => {
+            const existing = prevById.get(dbSc.id);
+            return withDefaultBudgetMeta({
+              ...dbSc,
+              budget_locked: existing?.budget_locked ?? dbSc.budget_locked,
+              budget_source_label: existing?.budget_source_label ?? dbSc.budget_source_label,
+              locked_actual_through_month:
+                existing?.locked_actual_through_month ?? dbSc.locked_actual_through_month,
+            });
+          });
+          // Preserve locally generated scenarios (e.g. Prognosa 2027 pulled from RKAP 2027 Final)
+          const localOnly = prev.filter((s) => !dbIds.has(s.id));
+          const combined = [...mergedDb, ...localOnly];
+          setActiveScenarioId((curr) =>
+            combined.some((s) => s.id === curr) ? curr : combined[0].id
+          );
+          return combined;
+        });
+      }
+
+      if (coaRes.data && coaRes.data.length > 0) {
+        setCoaAccounts(
+          coaRes.data.map((c) => ({
+            account_code: String(c.account_code).trim(),
+            account_name: c.account_name,
+            statement_type: c.statement_type,
+            report_line: c.report_line,
+            normal_balance: c.normal_balance,
+            is_active: c.is_active,
+          }))
+        );
+      }
+
+      if (!audRes.error && audRes.data) {
+        setAuditLogs(
+          audRes.data.map((a) => ({
+            id: a.id,
+            actor_id: a.actor_id,
+            actor_name: a.actor_name || "Sistem",
+            action: a.action,
+            object: a.object,
+            old_value: a.old_value,
+            new_value: a.new_value,
+            reason: a.reason,
+            created_at: a.created_at,
+          }))
+        );
+      }
+
+      if (!expRes.error && expRes.data) {
+        setExportLogs(
+          expRes.data.map((e) => ({
+            id: e.id,
+            scenario_id: e.scenario_id,
+            export_type: e.export_type,
+            file_name: e.file_name,
+            storage_path: e.storage_path,
+            sheets_included: e.sheets_included || [],
+            created_by_name: e.created_by_name || "Pengguna",
+            created_at: e.created_at,
+          }))
+        );
+      }
+    } catch (err) {
+      console.error("Failed to load Supabase data:", err);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [supabaseConnected]);
+
+  useEffect(() => {
+    if (!supabaseConnected) return;
+    refreshSupabaseData();
+
+    const supabase = createClient();
+    if (!supabase) return;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event) => {
+      refreshSupabaseData();
+    });
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, [supabaseConnected, refreshSupabaseData]);
+
+  const signOut = useCallback(async () => {
+    if (!supabaseConnected) return;
+    const supabase = createClient();
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    window.location.href = "/login";
+  }, [supabaseConnected]);
+
+  const currentUser = useMemo(() => {
+    const found = profiles.find((p) => p.id === currentUserId);
+    if (found) return found;
+    if (authUserFallback) return authUserFallback;
+    return profiles[0] ?? FALLBACK_GUEST_USER;
+  }, [profiles, currentUserId, authUserFallback]);
+
+  const activeScenario = useMemo(
+    () => scenarios.find((s) => s.id === activeScenarioId) ?? scenarios[0],
+    [scenarios, activeScenarioId]
+  );
+
+  const appendAudit = useCallback(
+    (action: string, object: string, oldVal: unknown, newVal: unknown, reason?: string) => {
+      const entry: AuditLogEntry = {
+        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        actor_id: currentUser.id,
+        actor_name: currentUser.name,
+        action,
+        object,
+        old_value: oldVal,
+        new_value: newVal,
+        reason,
+        created_at: new Date().toISOString(),
+      };
+      setAuditLogs((prev) => [entry, ...prev]);
+
+      if (supabaseConnected && currentUser.id && currentUser.id !== "unauthenticated") {
+        const supabase = createClient();
+        if (supabase) {
+          void supabase.from("audit_logs").insert({
+            actor_id: currentUser.id,
+            actor_name: currentUser.name,
+            action,
+            object,
+            old_value: oldVal ?? null,
+            new_value: newVal ?? null,
+            reason: reason ?? null,
+          });
+        }
+      }
+    },
+    [currentUser, supabaseConnected]
+  );
+
+  // Helper to resolve per-scenario inputs with safe fallback
+  const buildEngineInputForScenario = useCallback(
+    (sc: FiscalScenario, applyWhatIf: boolean): CalculationEngineInput => {
+      const isRkap = sc.type === "RKAP";
+      const fallbackId = isRkap ? SCENARIO_RKAP_2027_ID : SCENARIO_PROG_2026_ID;
+      const seedFacs = isRkap ? SEED_LOAN_FACILITIES_RKAP_2027 : SEED_LOAN_FACILITIES_PROG_2026;
+      const seedDds = isRkap ? SEED_LOAN_DRAWDOWNS_RKAP_2027 : SEED_LOAN_DRAWDOWNS_PROG_2026;
+      const baselineExistingShlPrincipal = computeInitialExistingShlPrincipal(
+        seedFacs,
+        seedDds,
+        sc
+      );
+      return {
+        scenario: sc,
+        coaAccounts,
+        openingBalances:
+          openingBalancesByScenario[sc.id] ??
+          (isRkap ? SEED_OPENING_BALANCES_RKAP_2027 : SEED_OPENING_BALANCES_PROG_2026),
+        lineItems:
+          lineItemsByScenario[sc.id] ??
+          lineItemsByScenario[fallbackId] ??
+          (isRkap ? SEED_LINE_ITEMS_RKAP_2027 : SEED_LINE_ITEMS_PROG_2026),
+        loanFacilities:
+          facilitiesByScenario[sc.id] ??
+          facilitiesByScenario[fallbackId] ??
+          seedFacs,
+        loanDrawdowns:
+          drawdownsByScenario[sc.id] ??
+          drawdownsByScenario[fallbackId] ??
+          seedDds,
+        payrollGroups:
+          payrollByScenario[sc.id] ??
+          payrollByScenario[fallbackId] ??
+          (isRkap ? SEED_PAYROLL_GROUPS_2027 : SEED_PAYROLL_GROUPS_2026),
+        assetModules,
+        beginningCashRupiah:
+          beginningCashByScenario[sc.id] ?? (isRkap ? 12_194_555 : 301_000_000),
+        baselineExistingShlPrincipal,
+        ...(applyWhatIf ? { whatIf } : {}),
+      };
+    },
+    [
+      coaAccounts,
+      openingBalancesByScenario,
+      lineItemsByScenario,
+      facilitiesByScenario,
+      drawdownsByScenario,
+      payrollByScenario,
+      assetModules,
+      beginningCashByScenario,
+      whatIf,
+    ]
+  );
+
+  const progScenario =
+    scenarios.find((s) => s.id === SCENARIO_PROG_2026_ID) ??
+    scenarios.find((s) => s.type === "PROGNOSA") ??
+    scenarios[0];
+  const rkapScenario =
+    scenarios.find((s) => s.id === SCENARIO_RKAP_2027_ID) ??
+    scenarios.find((s) => s.type === "RKAP") ??
+    scenarios[1] ??
+    scenarios[0];
+
+  const progEngineInput = useMemo(
+    () => buildEngineInputForScenario(progScenario, false),
+    [buildEngineInputForScenario, progScenario]
+  );
+  const rkapEngineInput = useMemo(
+    () => buildEngineInputForScenario(rkapScenario, true),
+    [buildEngineInputForScenario, rkapScenario]
+  );
+  const activeEngineInput = useMemo(
+    () => buildEngineInputForScenario(activeScenario, activeScenario.type === "RKAP"),
+    [buildEngineInputForScenario, activeScenario]
+  );
+
+  const prog2026Result = useMemo(() => runCalculationEngine(progEngineInput), [progEngineInput]);
+  const rkap2027Result = useMemo(() => runCalculationEngine(rkapEngineInput), [rkapEngineInput]);
+  const activeResult = useMemo(() => {
+    if (activeScenario.id === progScenario.id) return prog2026Result;
+    if (activeScenario.id === rkapScenario.id) return rkap2027Result;
+    return runCalculationEngine(activeEngineInput);
+  }, [
+    activeScenario.id,
+    progScenario.id,
+    rkapScenario.id,
+    prog2026Result,
+    rkap2027Result,
+    activeEngineInput,
+  ]);
+
+  const activeLineItems = activeResult.calculatedLineItems;
+
+  const isAdmin = currentUser.role === "ADMIN" && currentUser.is_active;
+  const canExport =
+    (currentUser.role === "ACCOUNTING" || currentUser.role === "ADMIN") &&
+    currentUser.is_active;
+  const canEditActiveScenario =
+    (currentUser.role === "ACCOUNTING" || currentUser.role === "ADMIN") &&
+    currentUser.is_active &&
+    activeScenario.status === "DRAFT";
+  const isBudgetLocked = activeScenario.budget_locked ?? activeScenario.type === "PROGNOSA";
+  const lockedActualThroughMonth =
+    activeScenario.type === "PROGNOSA"
+      ? (activeScenario.locked_actual_through_month ?? 0)
+      : 0;
+
+  const getScenarioStorageKey = useCallback(
+    (sc: FiscalScenario) => {
+      if (lineItemsByScenario[sc.id]) return sc.id;
+      return sc.type === "RKAP" ? SCENARIO_RKAP_2027_ID : SCENARIO_PROG_2026_ID;
+    },
+    [lineItemsByScenario]
+  );
+
+  const setCurrentUserRole = useCallback(
+    (role: UserRole) => {
+      if (supabaseConnected) return;
+      const target = profiles.find((p) => p.role === role);
+      if (target) {
+        setCurrentUserId(target.id);
+      }
+    },
+    [profiles, supabaseConnected]
+  );
+
+  const updateUserRole = useCallback(
+    (userId: string, role: UserRole) => {
+      if (!isAdmin) return;
+      setProfiles((prev) =>
+        prev.map((p) => {
+          if (p.id === userId) {
+            appendAudit("Ubah Role Pengguna", p.email, { role: p.role }, { role });
+            return { ...p, role };
+          }
+          return p;
+        })
+      );
+      if (supabaseConnected) {
+        const supabase = createClient();
+        if (supabase) {
+          void supabase
+            .from("profiles")
+            .update({ role, updated_at: new Date().toISOString() })
+            .eq("id", userId);
+        }
+      }
+    },
+    [isAdmin, appendAudit, supabaseConnected]
+  );
+
+  const toggleUserActive = useCallback(
+    (userId: string) => {
+      if (!isAdmin) return;
+      let nextActive: boolean | null = null;
+      setProfiles((prev) =>
+        prev.map((p) => {
+          if (p.id === userId) {
+            nextActive = !p.is_active;
+            appendAudit(
+              "Ubah Status Pengguna",
+              p.email,
+              { is_active: p.is_active },
+              { is_active: !p.is_active }
+            );
+            return { ...p, is_active: !p.is_active };
+          }
+          return p;
+        })
+      );
+      if (supabaseConnected && nextActive !== null) {
+        const supabase = createClient();
+        if (supabase) {
+          void supabase
+            .from("profiles")
+            .update({ is_active: nextActive, updated_at: new Date().toISOString() })
+            .eq("id", userId);
+        }
+      }
+    },
+    [isAdmin, appendAudit, supabaseConnected]
+  );
+
+  const addOrUpdateCoa = useCallback(
+    (acc: CoaAccount) => {
+      if (!isAdmin) return;
+      setCoaAccounts((prev) => {
+        const exists = prev.find((c) => c.account_code === acc.account_code);
+        appendAudit(
+          exists ? "Ubah Master COA" : "Tambah Master COA",
+          acc.account_code,
+          exists ?? null,
+          acc
+        );
+        if (exists) {
+          return prev.map((c) => (c.account_code === acc.account_code ? acc : c));
+        }
+        return [...prev, acc].sort((a, b) => a.account_code.localeCompare(b.account_code));
+      });
+      if (supabaseConnected) {
+        const supabase = createClient();
+        if (supabase) {
+          void supabase.from("coa_accounts").upsert({
+            account_code: acc.account_code,
+            account_name: acc.account_name,
+            statement_type: acc.statement_type,
+            report_line: acc.report_line ?? null,
+            normal_balance: acc.normal_balance,
+            is_active: acc.is_active ?? true,
+          });
+        }
+      }
+    },
+    [isAdmin, appendAudit, supabaseConnected]
+  );
+
+  const updateCutoffMonth = useCallback(
+    (month: number) => {
+      if (!canEditActiveScenario) return;
+      const oldMonth = activeScenario.cutoff_month;
+      setScenarios((prev) =>
+        prev.map((s) =>
+          s.id === activeScenario.id ? { ...s, cutoff_month: month, updated_at: new Date().toISOString() } : s
+        )
+      );
+      appendAudit("Ubah cut-off", activeScenario.name, { cutoff_month: oldMonth }, { cutoff_month: month });
+      if (supabaseConnected) {
+        const supabase = createClient();
+        if (supabase) {
+          void supabase
+            .from("fiscal_scenarios")
+            .update({ cutoff_month: month, updated_at: new Date().toISOString() })
+            .eq("id", activeScenario.id);
+        }
+      }
+    },
+    [canEditActiveScenario, activeScenario, appendAudit, supabaseConnected]
+  );
+
+  const toggleWithShl = useCallback(
+    (withShl: boolean) => {
+      if (!canEditActiveScenario) return;
+      const oldVal = activeScenario.with_shl;
+      setScenarios((prev) =>
+        prev.map((s) =>
+          s.id === activeScenario.id ? { ...s, with_shl: withShl, updated_at: new Date().toISOString() } : s
+        )
+      );
+      appendAudit("Ubah Skenario SHL", activeScenario.name, { with_shl: oldVal }, { with_shl: withShl });
+      if (supabaseConnected) {
+        const supabase = createClient();
+        if (supabase) {
+          void supabase
+            .from("fiscal_scenarios")
+            .update({ with_shl: withShl, updated_at: new Date().toISOString() })
+            .eq("id", activeScenario.id);
+        }
+      }
+    },
+    [canEditActiveScenario, activeScenario, appendAudit, supabaseConnected]
+  );
+
+  const toggleBudgetLock = useCallback(
+    (locked: boolean) => {
+      if (!canEditActiveScenario) return;
+      const oldVal = activeScenario.budget_locked ?? true;
+      setScenarios((prev) =>
+        prev.map((s) =>
+          s.id === activeScenario.id
+            ? { ...s, budget_locked: locked, updated_at: new Date().toISOString() }
+            : s
+        )
+      );
+      appendAudit(
+        locked ? "Kunci Anggaran Awal Tahun" : "Buka Kunci Anggaran Awal Tahun",
+        activeScenario.name,
+        { budget_locked: oldVal },
+        { budget_locked: locked }
+      );
+    },
+    [canEditActiveScenario, activeScenario, appendAudit]
+  );
+
+  const updateLineItemCell = useCallback(
+    (lineItemId: string, monthIndex: number, amount: number) => {
+      if (!canEditActiveScenario) return;
+      if (
+        activeScenario.type === "PROGNOSA" &&
+        monthIndex < lockedActualThroughMonth
+      ) {
+        return; // Bulan realisasi yang sudah diimpor & terkunci tidak boleh diubah
+      }
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setLineItemsByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((item) => {
+          if (item.id !== lineItemId) return item;
+          const nextMonthly = [...item.monthly];
+          const oldAmount = nextMonthly[monthIndex];
+          nextMonthly[monthIndex] = amount;
+          appendAudit(
+            "Ubah Nilai Bulanan",
+            `${item.item_name} (Bulan ${monthIndex + 1})`,
+            { amount: oldAmount },
+            { amount }
+          );
+          return { ...item, monthly: nextMonthly };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+    },
+    [canEditActiveScenario, activeScenario, lockedActualThroughMonth, getScenarioStorageKey, appendAudit]
+  );
+
+  const updateLineItemAnnualBudget = useCallback(
+    (lineItemId: string, annualBudget: number) => {
+      if (!canEditActiveScenario || isBudgetLocked) return;
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setLineItemsByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((item) => {
+          if (item.id !== lineItemId) return item;
+          const oldBudget = item.annual_budget;
+          appendAudit(
+            "Ubah Anggaran Tahunan",
+            `${activeScenario.name} — ${item.item_name}`,
+            { annual_budget: oldBudget },
+            { annual_budget: annualBudget }
+          );
+          return { ...item, annual_budget: annualBudget };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+    },
+    [canEditActiveScenario, isBudgetLocked, activeScenario, getScenarioStorageKey, appendAudit]
+  );
+
+  const updateLineItemMethod = useCallback(
+    (
+      lineItemId: string,
+      method: ProjectionMethod,
+      factor?: number,
+      cashLag?: number
+    ) => {
+      if (!canEditActiveScenario) return;
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setLineItemsByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((item) => {
+          if (item.id !== lineItemId) return item;
+          appendAudit(
+            "Ubah Metode Proyeksi",
+            item.item_name,
+            { projection_method: item.projection_method, cash_lag_months: item.cash_lag_months },
+            { projection_method: method, cash_lag_months: cashLag ?? item.cash_lag_months }
+          );
+          return {
+            ...item,
+            projection_method: method,
+            projection_factor: factor ?? item.projection_factor,
+            cash_lag_months: cashLag ?? item.cash_lag_months,
+          };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+    },
+    [canEditActiveScenario, activeScenario, lockedActualThroughMonth, getScenarioStorageKey, appendAudit]
+  );
+
+  const applyImportedRealisasi = useCallback(
+    (rows: Array<{ account_code: string; item_name: string; monthly: number[] }>): RealisasiImportResult => {
+      const lockedThrough =
+        activeScenario.type === "PROGNOSA"
+          ? (activeScenario.locked_actual_through_month ?? 0)
+          : 0;
+
+      if (!canEditActiveScenario || activeScenario.type !== "PROGNOSA") {
+        return {
+          ok: false,
+          updatedCount: 0,
+          lockedThroughMonth: lockedThrough,
+          newlyImportedMonths: [],
+          ignoredLockedDiffCells: 0,
+          ignoredSamples: [],
+          message: "Skenario tidak dalam status Draft atau bukan skenario Prognosa.",
+        };
+      }
+
+      const targetCutoff = activeScenario.cutoff_month;
+      if (targetCutoff <= lockedThrough) {
+        const lockedName = lockedThrough > 0 ? MONTH_FULL_NAMES[lockedThrough - 1] : "-";
+        const nextMonthNum = Math.min(12, lockedThrough + 1);
+        const nextMonthName = MONTH_FULL_NAMES[nextMonthNum - 1];
+        return {
+          ok: false,
+          updatedCount: 0,
+          lockedThroughMonth: lockedThrough,
+          newlyImportedMonths: [],
+          ignoredLockedDiffCells: 0,
+          ignoredSamples: [],
+          message:
+            lockedThrough >= 12
+              ? "Seluruh realisasi bulan Januari–Desember sudah terkunci."
+              : `Realisasi s.d. ${lockedName} (Bulan 1..${lockedThrough}) sudah terkunci dan tidak dapat ditimpa. Naikkan Bulan Cut-off ke ${nextMonthNum} — ${nextMonthName} terlebih dahulu untuk menambahkan realisasi bulan berikutnya.`,
+        };
+      }
+
+      const storageKey = getScenarioStorageKey(activeScenario);
+      const currentList = lineItemsByScenario[storageKey] ?? [];
+      const debitCounts = new Map<string, number>();
+      for (const li of currentList) {
+        if (li.debit_account) {
+          debitCounts.set(li.debit_account, (debitCounts.get(li.debit_account) ?? 0) + 1);
+        }
+      }
+
+      const newlyImportedMonths: number[] = [];
+      for (let m = lockedThrough; m < targetCutoff; m++) {
+        newlyImportedMonths.push(m + 1);
+      }
+
+      let updatedCount = 0;
+      let ignoredLockedDiffCells = 0;
+      const ignoredSamples: Array<{
+        item_name: string;
+        month: number;
+        existingVal: number;
+        fileVal: number;
+      }> = [];
+
+      const nextList = currentList.map((item) => {
+        const match = findMatchingImportRow(item, rows, debitCounts);
+        if (!match) return item;
+
+        // 1. Check locked months (0 .. lockedThrough - 1): NEVER overwrite!
+        for (let m = 0; m < lockedThrough; m++) {
+          const existingVal = item.monthly[m] ?? 0;
+          const fileVal = match.monthly[m] ?? existingVal;
+          if (Math.abs(existingVal - fileVal) > 0.5) {
+            ignoredLockedDiffCells += 1;
+            if (ignoredSamples.length < 5) {
+              ignoredSamples.push({
+                item_name: item.item_name,
+                month: m + 1,
+                existingVal,
+                fileVal,
+              });
+            }
+          }
+        }
+
+        // 2. Append ONLY newly open months (lockedThrough .. targetCutoff - 1)
+        const nextMonthly = [...item.monthly];
+        for (let m = lockedThrough; m < targetCutoff; m++) {
+          nextMonthly[m] = match.monthly[m] ?? nextMonthly[m];
+        }
+        updatedCount += 1;
+        return { ...item, monthly: nextMonthly };
+      });
+
+      setLineItemsByScenario((prev) => ({ ...prev, [storageKey]: nextList }));
+
+      // Advance progressive lock so newly imported months are now permanently locked too!
+      setScenarios((prev) =>
+        prev.map((s) =>
+          s.id === activeScenario.id
+            ? {
+                ...s,
+                locked_actual_through_month: targetCutoff,
+                updated_at: new Date().toISOString(),
+              }
+            : s
+        )
+      );
+
+      const newMonthLabels = newlyImportedMonths
+        .map((m) => MONTH_FULL_NAMES[m - 1])
+        .join(", ");
+      const lockedRangeLabel =
+        lockedThrough > 0
+          ? `Jan–${MONTH_FULL_NAMES[lockedThrough - 1]}`
+          : "tidak ada";
+      const nextLockedRangeLabel = `Jan–${MONTH_FULL_NAMES[targetCutoff - 1]}`;
+
+      appendAudit("Impor Realisasi (Append Terkunci)", activeScenario.name, {
+        locked_through_before: lockedThrough,
+      }, {
+        rows_imported: rows.length,
+        items_updated: updatedCount,
+        newly_imported_months: newlyImportedMonths,
+        locked_through_after: targetCutoff,
+        ignored_locked_diff_cells: ignoredLockedDiffCells,
+      });
+
+      const baseMsg = `Berhasil menambahkan realisasi bulan ${newMonthLabels} pada ${updatedCount} pos. Realisasi ${nextLockedRangeLabel} sekarang terkunci permanen.`;
+      const diffMsg =
+        ignoredLockedDiffCells > 0
+          ? ` (${ignoredLockedDiffCells} sel pada bulan terkunci ${lockedRangeLabel} yang berbeda di file telah diabaikan sehingga data lama tidak berubah.)`
+          : lockedThrough > 0
+            ? ` (Data bulan terkunci ${lockedRangeLabel} tetap utuh tidak berubah.)`
+            : "";
+
+      return {
+        ok: true,
+        updatedCount,
+        lockedThroughMonth: targetCutoff,
+        newlyImportedMonths,
+        ignoredLockedDiffCells,
+        ignoredSamples,
+        message: baseMsg + diffMsg,
+      };
+    },
+    [
+      canEditActiveScenario,
+      activeScenario,
+      getScenarioStorageKey,
+      lineItemsByScenario,
+      appendAudit,
+    ]
+  );
+
+  const applyImportedBudgets = useCallback(
+    (rows: Array<{ account_code: string; item_name: string; annual_budget: number }>) => {
+      if (!canEditActiveScenario || isBudgetLocked || activeScenario.type !== "PROGNOSA") {
+        return { updatedCount: 0 };
+      }
+      const storageKey = getScenarioStorageKey(activeScenario);
+      const currentList = lineItemsByScenario[storageKey] ?? [];
+      const plItemsOnly = currentList.filter((li) => li.section !== "CASH_OUT");
+      const debitCounts = new Map<string, number>();
+      for (const li of plItemsOnly) {
+        if (li.debit_account) {
+          debitCounts.set(li.debit_account, (debitCounts.get(li.debit_account) ?? 0) + 1);
+        }
+      }
+
+      let updatedCount = 0;
+      const nextList = currentList.map((item) => {
+        if (item.section === "CASH_OUT") return item;
+        const match = findMatchingImportRow(item, rows, debitCounts);
+        if (!match) return item;
+        updatedCount += 1;
+        return { ...item, annual_budget: match.annual_budget };
+      });
+
+      setLineItemsByScenario((prev) => ({ ...prev, [storageKey]: nextList }));
+      setScenarios((prev) =>
+        prev.map((s) =>
+          s.id === activeScenario.id
+            ? {
+                ...s,
+                budget_source_label: `Impor Anggaran Awal Tahun (${new Date().toLocaleDateString("id-ID")})`,
+                updated_at: new Date().toISOString(),
+              }
+            : s
+        )
+      );
+
+      appendAudit("Impor Anggaran Awal Tahun", activeScenario.name, null, {
+        rows_imported: rows.length,
+        items_updated: updatedCount,
+      });
+      return { updatedCount };
+    },
+    [
+      canEditActiveScenario,
+      isBudgetLocked,
+      activeScenario,
+      getScenarioStorageKey,
+      lineItemsByScenario,
+      appendAudit,
+    ]
+  );
+
+  const createOrSyncPrognosaFromFinalRkap = useCallback(
+    (rkapScenarioId: string) => {
+      if (
+        !(currentUser.role === "ACCOUNTING" || currentUser.role === "ADMIN") ||
+        !currentUser.is_active
+      ) {
+        return {
+          ok: false,
+          message: "Hanya role Accounting atau Admin yang dapat menarik Anggaran dari RKAP Final.",
+        };
+      }
+
+      const sourceRkap = scenarios.find(
+        (s) => s.id === rkapScenarioId && s.type === "RKAP"
+      );
+      if (!sourceRkap) {
+        return { ok: false, message: "Skenario sumber RKAP tidak ditemukan." };
+      }
+      if (sourceRkap.status !== "FINAL") {
+        return {
+          ok: false,
+          message: `Skenario "${sourceRkap.name}" masih berstatus DRAFT. Finalisasi RKAP terlebih dahulu agar Anggaran tahun ${sourceRkap.year} resmi terkunci sebelum ditarik ke Prognosa.`,
+        };
+      }
+
+      const sourceInput = buildEngineInputForScenario(sourceRkap, false);
+      const sourceResult = runCalculationEngine(sourceInput);
+      const targetScenarioId = `33333333-3333-4333-8333-33333333${sourceRkap.year}`;
+      const existingProg = scenarios.find(
+        (s) => s.type === "PROGNOSA" && s.year === sourceRkap.year
+      );
+
+      if (existingProg && existingProg.status === "FINAL") {
+        return {
+          ok: false,
+          message: `Skenario "${existingProg.name}" sudah berstatus FINAL dan tidak dapat ditimpa.`,
+        };
+      }
+
+      const progId = existingProg?.id ?? targetScenarioId;
+      const existingItems = existingProg ? lineItemsByScenario[progId] : undefined;
+
+      // Build Prognosa line items whose annual_budget is pulled from Final RKAP 12-month totals
+      const syncedItems: LineItem[] = sourceResult.calculatedLineItems.map((rkapItem) => {
+        const rkapAnnualTotal = Math.round(rkapItem.monthly.reduce((s, v) => s + v, 0));
+        const prevItem = existingItems?.find(
+          (li) =>
+            li.item_name.toLowerCase().trim() === rkapItem.item_name.toLowerCase().trim() &&
+            li.section === rkapItem.section
+        );
+
+        // Preserve any actuals already imported if syncing into an existing Prognosa draft
+        const monthly = prevItem ? [...prevItem.monthly] : [...rkapItem.monthly];
+        const method: ProjectionMethod =
+          prevItem?.projection_method ??
+          (rkapItem.projection_method === "MODULE"
+            ? "MODULE"
+            : rkapItem.section === "PL_ROUTINE" && rkapItem.lr_category !== "Domestik" && rkapItem.lr_category !== "Beban Bunga"
+              ? "ACTUAL_PLUS_SPLIT"
+              : "MANUAL");
+
+        return {
+          ...rkapItem,
+          id: prevItem?.id ?? `p${sourceRkap.year}-${rkapItem.id}`,
+          scenario_id: progId,
+          annual_budget: rkapAnnualTotal,
+          prior_year_amount: rkapAnnualTotal,
+          projection_method: method,
+          monthly,
+        };
+      });
+
+      const nextProgScenario: FiscalScenario = {
+        id: progId,
+        name: existingProg?.name ?? `Prognosa ${sourceRkap.year} (Baseline RKAP ${sourceRkap.year})`,
+        year: sourceRkap.year,
+        type: "PROGNOSA",
+        cutoff_month: existingProg?.cutoff_month ?? 1,
+        with_shl: sourceRkap.with_shl,
+        status: "DRAFT",
+        base_scenario_id: sourceRkap.id,
+        assumption_version: sourceRkap.assumption_version,
+        budget_locked: true,
+        budget_source_label: `Tarik Otomatis dari ${sourceRkap.name} (FINAL)`,
+        locked_actual_through_month: existingProg?.locked_actual_through_month ?? 0,
+        updated_at: new Date().toISOString(),
+      };
+
+      setScenarios((prev) => {
+        if (prev.some((s) => s.id === progId)) {
+          return prev.map((s) => (s.id === progId ? nextProgScenario : s));
+        }
+        return [...prev, nextProgScenario];
+      });
+
+      setLineItemsByScenario((prev) => ({ ...prev, [progId]: syncedItems }));
+      setFacilitiesByScenario((prev) => ({
+        ...prev,
+        [progId]: sourceInput.loanFacilities.map((f) => ({ ...f, scenario_id: progId })),
+      }));
+      setDrawdownsByScenario((prev) => ({
+        ...prev,
+        [progId]: [...sourceInput.loanDrawdowns],
+      }));
+      setPayrollByScenario((prev) => ({
+        ...prev,
+        [progId]: sourceInput.payrollGroups.map((pg) => ({ ...pg, scenario_id: progId })),
+      }));
+      setOpeningBalancesByScenario((prev) => ({
+        ...prev,
+        [progId]: [...sourceInput.openingBalances],
+      }));
+      setBeginningCashByScenario((prev) => ({
+        ...prev,
+        [progId]: sourceInput.beginningCashRupiah,
+      }));
+
+      setActiveScenarioId(progId);
+
+      const plCount = syncedItems.filter((i) => i.section !== "CASH_OUT").length;
+      appendAudit("Tarik Anggaran dari RKAP Final", nextProgScenario.name, null, {
+        source_rkap: sourceRkap.name,
+        target_prognosa: nextProgScenario.name,
+        pos_synced: plCount,
+        budget_locked: true,
+      });
+
+      return {
+        ok: true,
+        scenarioId: progId,
+        itemCount: plCount,
+        message: `Berhasil menarik ${plCount} pos Anggaran dari "${sourceRkap.name} (FINAL)" ke "${nextProgScenario.name}" dan mengunci Anggaran Awal Tahun.`,
+      };
+    },
+    [
+      currentUser,
+      scenarios,
+      buildEngineInputForScenario,
+      lineItemsByScenario,
+      appendAudit,
+    ]
+  );
+
+  const commitWhatIfToRkapDraft = useCallback(() => {
+    if (!canEditActiveScenario || activeScenario.type !== "RKAP") return;
+    const storageKey = getScenarioStorageKey(activeScenario);
+    setLineItemsByScenario((prev) => ({
+      ...prev,
+      [storageKey]: activeResult.calculatedLineItems,
+    }));
+    setWhatIf({});
+    appendAudit("Simpan Draft RKAP (What-If)", activeScenario.name, null, { whatIf });
+  }, [canEditActiveScenario, activeScenario, getScenarioStorageKey, activeResult, whatIf, appendAudit]);
+
+  const bumpAssumptionVersion = useCallback(() => {
+    setScenarios((prev) =>
+      prev.map((s) =>
+        s.id === activeScenario.id
+          ? { ...s, assumption_version: s.assumption_version + 1, updated_at: new Date().toISOString() }
+          : s
+      )
+    );
+    setAssumptions((prev) =>
+      prev.map((a) => ({
+        ...a,
+        version: a.version + 1,
+        updated_at: new Date().toISOString(),
+        updated_by_name: currentUser.name,
+      }))
+    );
+  }, [activeScenario.id, currentUser.name]);
+
+  const updateLoanFacilityRate = useCallback(
+    (facilityId: string, annualRate: number) => {
+      if (!canEditActiveScenario) return;
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setFacilitiesByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((f) => {
+          if (f.id !== facilityId) return f;
+          appendAudit("Ubah Suku Bunga", f.facility_name, { annual_rate: f.annual_rate }, { annual_rate: annualRate });
+          return { ...f, annual_rate: annualRate };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
+  );
+
+  const updateLoanFacilityPrincipal = useCallback(
+    (facilityId: string, principal: number) => {
+      if (!canEditActiveScenario) return;
+      const safePrincipal = Math.max(0, Number.isFinite(principal) ? principal : 0);
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setFacilitiesByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((f) => {
+          if (f.id !== facilityId) return f;
+          appendAudit("Ubah Pokok Pinjaman", f.facility_name, { principal: f.principal }, { principal: safePrincipal });
+          return { ...f, principal: safePrincipal };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
+  );
+
+  const addLoanFacility = useCallback(
+    (facility: Omit<LoanFacility, "id" | "scenario_id">) => {
+      if (!canEditActiveScenario) return;
+      const storageKey = getScenarioStorageKey(activeScenario);
+      const newFac: LoanFacility = {
+        ...facility,
+        id: `fac-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        scenario_id: activeScenario.id,
+      };
+      setFacilitiesByScenario((prev) => ({
+        ...prev,
+        [storageKey]: [...(prev[storageKey] ?? []), newFac],
+      }));
+      appendAudit("Tambah Fasilitas Pinjaman", newFac.facility_name, null, newFac);
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
+  );
+
+  const deleteLoanFacility = useCallback(
+    (facilityId: string) => {
+      if (!canEditActiveScenario) return;
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setFacilitiesByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const removed = list.find((f) => f.id === facilityId);
+        if (removed) {
+          appendAudit(
+            "Hapus Fasilitas Pinjaman",
+            removed.facility_name,
+            { facility_type: removed.facility_type, principal: removed.principal, annual_rate: removed.annual_rate },
+            null
+          );
+        }
+        return { ...prev, [storageKey]: list.filter((f) => f.id !== facilityId) };
+      });
+      setDrawdownsByScenario((prev) => ({
+        ...prev,
+        [storageKey]: (prev[storageKey] ?? []).filter((d) => d.facility_id !== facilityId),
+      }));
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
+  );
+
+  const updateLoanDrawdown = useCallback(
+    (facilityId: string, month: number, amount: number) => {
+      if (!canEditActiveScenario || month < 1 || month > 12) return;
+      const safeAmount = Math.max(0, Number.isFinite(amount) ? amount : 0);
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setDrawdownsByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const exists = list.some((d) => d.facility_id === facilityId && d.month === month);
+        const nextList = exists
+          ? list.map((d) =>
+              d.facility_id === facilityId && d.month === month
+                ? { ...d, amount: safeAmount }
+                : d
+            )
+          : [...list, { facility_id: facilityId, month, amount: safeAmount }];
+        return { ...prev, [storageKey]: nextList };
+      });
+      appendAudit("Ubah Pencairan Pinjaman", `${facilityId} (Bulan ${month})`, null, { amount: safeAmount });
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
+  );
+
+  const resetLoanFacilitiesToDefault = useCallback(() => {
+    if (!canEditActiveScenario) return;
+    const storageKey = getScenarioStorageKey(activeScenario);
+    const isRkap = activeScenario.type === "RKAP";
+    setFacilitiesByScenario((prev) => ({
+      ...prev,
+      [storageKey]: isRkap ? SEED_LOAN_FACILITIES_RKAP_2027 : SEED_LOAN_FACILITIES_PROG_2026,
+    }));
+    setDrawdownsByScenario((prev) => ({
+      ...prev,
+      [storageKey]: isRkap ? SEED_LOAN_DRAWDOWNS_RKAP_2027 : SEED_LOAN_DRAWDOWNS_PROG_2026,
+    }));
+    appendAudit("Reset Fasilitas Pinjaman", activeScenario.name, null, { reset: true });
+    bumpAssumptionVersion();
+  }, [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]);
+
+  const updatePayrollBaseSalary = useCallback(
+    (payrollId: string, baseSalary: number) => {
+      if (!canEditActiveScenario) return;
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setPayrollByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((pg) => {
+          if (pg.id !== payrollId) return pg;
+          appendAudit("Ubah Asumsi Gaji", pg.role_name, { base_salary: pg.base_salary }, { base_salary: baseSalary });
+          return { ...pg, base_salary: baseSalary };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
+  );
+
+  const updatePayrollField = useCallback(
+    (
+      payrollId: string,
+      field: "base_salary" | "allowance" | "tax_rate" | "jamsostek_rate",
+      value: number
+    ) => {
+      if (!canEditActiveScenario) return;
+      const safeVal = Math.max(0, Number.isFinite(value) ? value : 0);
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setPayrollByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((pg) => {
+          if (pg.id !== payrollId) return pg;
+          appendAudit("Ubah Parameter Gaji", `${pg.role_name} (${field})`, { [field]: pg[field] }, { [field]: safeVal });
+          return { ...pg, [field]: safeVal };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
+  );
+
+  const updateAssetModuleAmount = useCallback(
+    (moduleId: string, amount: number) => {
+      if (!canEditActiveScenario) return;
+      const safeVal = Math.max(0, Number.isFinite(amount) ? amount : 0);
+      setAssetModules((prev) =>
+        prev.map((m) => {
+          if (m.id !== moduleId) return m;
+          appendAudit("Ubah Modul Aset", m.item_name, { amount: m.amount }, { amount: safeVal });
+          return { ...m, amount: safeVal };
+        })
+      );
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, appendAudit, bumpAssumptionVersion]
+  );
+
+  const updateAssetModulePercentage = useCallback(
+    (moduleId: string, percentage: number) => {
+      if (!canEditActiveScenario) return;
+      const safePct = Math.max(0, Number.isFinite(percentage) ? percentage : 0);
+      setAssetModules((prev) =>
+        prev.map((m) => {
+          if (m.id !== moduleId) return m;
+          appendAudit("Ubah Persentase Jamrek", m.item_name, { percentage: m.percentage }, { percentage: safePct });
+          return { ...m, percentage: safePct };
+        })
+      );
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, appendAudit, bumpAssumptionVersion]
+  );
+
+  const updateAssetModuleEconomicImpact = useCallback(
+    (moduleId: string, economicImpact: number) => {
+      if (!canEditActiveScenario) return;
+      const safeVal = Math.max(0, Number.isFinite(economicImpact) ? economicImpact : 0);
+      setAssetModules((prev) =>
+        prev.map((m) => {
+          if (m.id !== moduleId) return m;
+          appendAudit("Ubah Dampak SHL", m.item_name, { economic_impact: m.economic_impact }, { economic_impact: safeVal });
+          return { ...m, economic_impact: safeVal };
+        })
+      );
+      bumpAssumptionVersion();
+    },
+    [canEditActiveScenario, appendAudit, bumpAssumptionVersion]
+  );
+
+  const finalizeActiveScenario = useCallback(async () => {
+    const res = await fetch("/api/scenarios/finalize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "FINALIZE",
+        scenarioId: activeScenario.id,
+        engineInput: activeEngineInput,
+        actorRole: currentUser.role,
+        actorName: currentUser.name,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      return { ok: false, message: data.error ?? "Gagal memfinalkan skenario." };
+    }
+    setScenarios((prev) =>
+      prev.map((s) =>
+        s.id === activeScenario.id
+          ? { ...s, status: "FINAL", finalized_by: currentUser.id, finalized_at: new Date().toISOString() }
+          : s
+      )
+    );
+    if (supabaseConnected) {
+      void refreshSupabaseData();
+    } else {
+      appendAudit("Finalisasi", activeScenario.name, { status: "DRAFT" }, { status: "FINAL" });
+    }
+    return { ok: true, message: data.message };
+  }, [activeScenario, activeEngineInput, currentUser, appendAudit, supabaseConnected, refreshSupabaseData]);
+
+  const unlockScenario = useCallback(
+    async (scenarioId: string, reason: string) => {
+      const res = await fetch("/api/scenarios/finalize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "UNLOCK",
+          scenarioId,
+          reason,
+          actorRole: currentUser.role,
+          actorName: currentUser.name,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, message: data.error ?? "Gagal membuka kunci skenario." };
+      }
+      const target = scenarios.find((s) => s.id === scenarioId);
+      setScenarios((prev) =>
+        prev.map((s) => (s.id === scenarioId ? { ...s, status: "DRAFT" } : s))
+      );
+      if (supabaseConnected) {
+        void refreshSupabaseData();
+      } else {
+        appendAudit(
+          "Buka Kunci Final",
+          target?.name ?? scenarioId,
+          { status: "FINAL" },
+          { status: "DRAFT" },
+          reason
+        );
+      }
+      return { ok: true, message: data.message };
+    },
+    [currentUser, scenarios, appendAudit, supabaseConnected, refreshSupabaseData]
+  );
+
+  const recordExportLog = useCallback(
+    (entry: Omit<ExportLogEntry, "id" | "created_at">) => {
+      if (supabaseConnected) {
+        void refreshSupabaseData();
+      } else {
+        setExportLogs((prev) => [
+          {
+            ...entry,
+            id: `exp-${Date.now()}`,
+            created_at: new Date().toISOString(),
+          },
+          ...prev,
+        ]);
+        appendAudit("Export Excel", entry.file_name, null, { sheets: entry.sheets_included });
+      }
+    },
+    [appendAudit, supabaseConnected, refreshSupabaseData]
+  );
+
+  const activeStorageKey = getScenarioStorageKey(activeScenario);
+
+  const value: FinanceContextValue = {
+    supabaseConnected,
+    authLoading,
+    profileMissing,
+    profileErrorDetail,
+    currentUser,
+    setCurrentUserRole,
+    signOut,
+    refreshSupabaseData,
+    profiles,
+    updateUserRole,
+    toggleUserActive,
+    scenarios,
+    activeScenarioId,
+    setActiveScenarioId,
+    activeScenario,
+    prog2026Result,
+    rkap2027Result,
+    progEngineInput,
+    rkapEngineInput,
+    activeResult,
+    activeEngineInput,
+    coaAccounts,
+    addOrUpdateCoa,
+    activeLineItems,
+    updateCutoffMonth,
+    toggleWithShl,
+    updateLineItemCell,
+    updateLineItemMethod,
+    applyImportedRealisasi,
+    lockedActualThroughMonth,
+    isBudgetLocked,
+    toggleBudgetLock,
+    updateLineItemAnnualBudget,
+    applyImportedBudgets,
+    createOrSyncPrognosaFromFinalRkap,
+    whatIf,
+    setWhatIf,
+    commitWhatIfToRkapDraft,
+    assumptions,
+    loanFacilities: facilitiesByScenario[activeStorageKey] ?? SEED_LOAN_FACILITIES_PROG_2026,
+    loanDrawdowns: drawdownsByScenario[activeStorageKey] ?? SEED_LOAN_DRAWDOWNS_PROG_2026,
+    payrollGroups: payrollByScenario[activeStorageKey] ?? SEED_PAYROLL_GROUPS_2026,
+    assetModules,
+    updateLoanFacilityRate,
+    updateLoanFacilityPrincipal,
+    addLoanFacility,
+    deleteLoanFacility,
+    updateLoanDrawdown,
+    resetLoanFacilitiesToDefault,
+    updatePayrollBaseSalary,
+    updatePayrollField,
+    updateAssetModuleAmount,
+    updateAssetModulePercentage,
+    updateAssetModuleEconomicImpact,
+    finalizeActiveScenario,
+    unlockScenario,
+    recordExportLog,
+    auditLogs,
+    exportLogs,
+    canEditActiveScenario,
+    canExport,
+    isAdmin,
+  };
+
+  return <FinanceContext.Provider value={value}>{children}</FinanceContext.Provider>;
+}
+
+export function useFinance() {
+  const ctx = useContext(FinanceContext);
+  if (!ctx) throw new Error("useFinance must be used inside FinanceProvider");
+  return ctx;
+}
