@@ -1,6 +1,8 @@
 export type UserRole = "SPECTATOR" | "ACCOUNTING" | "ADMIN";
 export type ScenarioType = "PROGNOSA" | "RKAP";
 export type ScenarioStatus = "DRAFT" | "FINAL";
+export type DataCoverage = "FULL" | "PARTIAL_LR_ONLY";
+export type DisplayUnit = "IDR" | "THOUSAND" | "MILLION";
 export type StatementType = "PL" | "CF" | "NERACA";
 export type CoaStatementType = "PL" | "NERACA";
 export type NormalBalanceType = "DEBIT" | "CREDIT";
@@ -12,6 +14,11 @@ export type ProjectionMethod =
   | "MANUAL"
   | "MODULE";
 export type MonthlyValueType = "ACTUAL" | "PROJECTION" | "MANUAL";
+export type AnnualDistributionMode = "EVEN" | "PROPORTIONAL" | "EVENT_MONTHS";
+export type ReconciliationSeverity = "BLOCKER" | "WARNING" | "INFO";
+export type VersionStatus = "PROCESSED" | "FINAL" | "SUPERSEDED";
+
+export const ENGINE_VERSION = "2.0.0-sia-blueprint";
 
 export const MONTH_NAMES = [
   "Jan",
@@ -43,6 +50,18 @@ export const MONTH_FULL_NAMES = [
   "Desember",
 ] as const;
 
+export interface FundingPolicy {
+  autoProposeShl: boolean;
+  minCashRupiah: number; // Default: 0 (D03)
+  drawIncrementRupiah: number; // Default: 500_000_000 (Rp 500 juta, D03)
+}
+
+export const DEFAULT_FUNDING_POLICY: FundingPolicy = {
+  autoProposeShl: false,
+  minCashRupiah: 0,
+  drawIncrementRupiah: 500_000_000,
+};
+
 export interface UserProfile {
   id: string;
   name: string;
@@ -65,6 +84,7 @@ export interface CoaAccount {
 
 export interface FiscalScenario {
   id: string;
+  entity_code?: string; // Default: "SIA" (D01)
   name: string;
   year: number;
   type: ScenarioType;
@@ -73,6 +93,10 @@ export interface FiscalScenario {
   status: ScenarioStatus;
   base_scenario_id: string | null;
   assumption_version: number;
+  revision?: number; // Optimistic concurrency revision (Blueprint §4.3)
+  data_coverage?: DataCoverage; // FULL vs PARTIAL_LR_ONLY (D02)
+  funding_policy?: FundingPolicy; // D03 auto-SHL policy
+  operational_volume_ton?: number; // Sales volume driver in tons (D05 / §7.5)
   budget_locked?: boolean;
   budget_source_label?: string | null;
   locked_actual_through_month?: number; // 0..12: bulan 1..n sudah terkunci permanen
@@ -114,8 +138,11 @@ export interface LineItem {
   cf_category?: string | null;
   module_ref?: string | null;
   linked_pl_item_id?: string | null;
-  monthly: number[]; // Length 12 (index 0 = Jan .. 11 = Des), Full Rupiah
+  monthly: number[]; // Length 12 (index 0 = Jan .. 11 = Des), Effective Full Rupiah
   monthly_types?: MonthlyValueType[]; // Length 12
+  auto_monthly?: number[]; // Length 12: auto-computed values prior to manual override (D06)
+  manual_overrides?: (number | null)[]; // Length 12: explicit override (0 is valid; null = use auto) (D06)
+  override_reasons?: (string | null)[]; // Length 12: audit reason for manual overrides
 }
 
 export interface AssumptionItem {
@@ -130,6 +157,17 @@ export interface AssumptionItem {
   updated_by_name?: string;
 }
 
+export interface LoanRateSegment {
+  effective_date: string; // YYYY-MM-DD
+  annual_rate: number; // decimal e.g. 0.0644
+}
+
+export interface LoanEvent {
+  date: string; // YYYY-MM-DD (if omitted on LoanDrawdown, defaults to 1st of month per D04)
+  type: "DRAW" | "REPAY";
+  amount: number; // Full Rupiah (positive)
+}
+
 export interface LoanFacility {
   id: string;
   scenario_id: string;
@@ -138,17 +176,22 @@ export interface LoanFacility {
   facility_type: "SHL" | "NP";
   is_existing: boolean;
   principal: number; // Full Rupiah
+  limit_amount?: number | null; // Optional facility cap in Full Rupiah (D03)
   annual_rate: number; // e.g. 0.0644
   day_basis: 360;
   start_date?: string | null;
   end_date?: string | null;
-  monthly_extra_fees?: Record<number, number>; // 1-based month -> extra fee/charge in Full Rupiah (e.g. Bunga 2026 NP +5 jt Okt & Nov)
+  rate_segments?: LoanRateSegment[]; // Optional date-segmented rates (D04)
+  monthly_extra_fees?: Record<number, number>; // 1-based month -> explicit approved adjustment in Full Rupiah
 }
 
 export interface LoanDrawdown {
   facility_id: string;
   month: number; // 1..12
-  amount: number; // Full Rupiah
+  amount: number; // Full Rupiah (positive = draw, negative = repayment)
+  transaction_date?: string | null; // YYYY-MM-DD; defaults to YYYY-MM-01 (D04)
+  event_type?: "DRAW" | "REPAY"; // Default "DRAW" (if negative amount, treated as repayment)
+  is_manual_override?: boolean; // True if user explicitly overrode auto-SHL for this month
 }
 
 export interface PayrollGroup {
@@ -188,6 +231,17 @@ export interface WhatIfAdjustments {
   globalPct?: number; // e.g. 0.03 for +3%
   categoryPct?: Record<string, number>; // e.g. { "Gaji": 0.03, "Keamanan": 0.03, "PNBP": 0.05 }
   itemPct?: Record<string, number>; // line_item_id -> pct
+}
+
+export interface ReconciliationIssue {
+  code: string;
+  severity: ReconciliationSeverity;
+  title: string;
+  expected?: number | null;
+  observed?: number | null;
+  difference?: number | null;
+  source: string;
+  recommendedAction: string;
 }
 
 export interface SupportModulesResult {
@@ -248,8 +302,10 @@ export interface InterestFacilitySchedule {
   facility_name: string;
   facility_type: "SHL" | "NP";
   principal: number;
+  limit_amount?: number | null;
   annual_rate: number;
   day_basis: 360;
+  monthlyBalanceRupiah: number[]; // length 12 ending principal per month
   monthlyInterestRupiah: number[]; // length 12
   monthlyInterestMillions: number[]; // length 12
   totalInterestRupiah: number;
@@ -301,6 +357,10 @@ export interface StatementLine {
 
 export interface PLStatement {
   lines: StatementLine[];
+  volumeTon: number;
+  weightedAspRupiah: number | null; // null = N/A when volume = 0 (§5.2)
+  grossMarginPct: number | null; // null = N/A when revenue = 0 (§7.5)
+  ebitdaMarginPct: number | null; // null = N/A when revenue = 0 (§7.5)
   penjualanNetto: number;
   hpp: number;
   labaKotor: number;
@@ -329,11 +389,16 @@ export interface CFStatement {
   surplusDeficit: number[]; // length 12, Jutaan Rupiah
   beginningBalance: number[]; // length 12, Jutaan Rupiah
   endingBalance: number[]; // length 12, Jutaan Rupiah
+  cashBeforeNewShl: number[]; // length 12, Jutaan Rupiah (D03)
+  autoProposedShl: number[]; // length 12, Jutaan Rupiah (D03)
+  effectiveShlDraw: number[]; // length 12, Jutaan Rupiah (D03)
   annualOperating: number;
   annualInvesting: number;
   annualFinancing: number;
   annualSurplusDeficit: number;
   yearEndCash: number;
+  tbCashClosingMillions: number;
+  cashTbCfGapMillions: number;
 }
 
 export interface NeracaStatement {
@@ -367,10 +432,12 @@ export interface CalculationEngineInput {
   assetModules: AssetModule[];
   beginningCashRupiah: number;
   whatIf?: WhatIfAdjustments;
-  baselineExistingShlPrincipal?: number; // Initial existing + pre-cutoff SHL principal for live debt adjustment on deletion/edit
+  baselineExistingShlPrincipal?: number;
 }
 
 export interface CalculationEngineOutput {
+  engineVersion: string;
+  dataCoverage: DataCoverage;
   supportModules: SupportModulesResult;
   calculatedLineItems: LineItem[];
   interest: IterativeInterestResult;
@@ -383,6 +450,57 @@ export interface CalculationEngineOutput {
   balanceDiffRupiah: number;
   balanceDiffMillions: number;
   isBalanced: boolean;
+  fundingShortfallMonths: number[];
+  reconciliationIssues: ReconciliationIssue[];
+  hasBlockers: boolean;
+}
+
+export interface VersionReportSummary {
+  penjualanNettoM: number;
+  hppM: number;
+  labaKotorM: number;
+  bebanUsahaM: number;
+  bebanBungaM: number;
+  labaSetelahPajakM: number;
+  ebitdaM: number;
+  ebitdaMarginPct: number | null;
+  volumeTon: number;
+  yearEndCashM: number;
+  totalAsetM: number;
+  utangShlM: number;
+  totalShlDrawM: number;
+  balanceDiffRupiah: number;
+  isBalanced: boolean;
+  blockerCount: number;
+  warningCount: number;
+}
+
+export interface ScenarioVersionRecord {
+  id: string;
+  entity_code: string;
+  scenario_id: string;
+  scenario_type: ScenarioType;
+  fiscal_year: number;
+  cutoff_month: number;
+  version_number: number;
+  version_code: string;
+  label: string;
+  parent_version_id?: string | null;
+  status: VersionStatus;
+  data_coverage: DataCoverage;
+  input_hash: string;
+  engine_version: string;
+  report_summary: VersionReportSummary;
+  reconciliation_issues: ReconciliationIssue[];
+  artifact_file_name?: string | null;
+  artifact_storage_path?: string | null;
+  artifact_sha256?: string | null;
+  artifact_size_bytes?: number | null;
+  formula_count: number;
+  created_by_name: string;
+  approved_by_name?: string | null;
+  approved_at?: string | null;
+  created_at: string;
 }
 
 export interface AuditLogEntry {
@@ -404,6 +522,8 @@ export interface ExportLogEntry {
   file_name: string;
   storage_path?: string | null;
   sheets_included: string[];
+  sha256?: string | null;
+  formula_count?: number;
   created_by?: string | null;
   created_by_name: string;
   created_at: string;

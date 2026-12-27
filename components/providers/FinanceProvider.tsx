@@ -8,7 +8,10 @@ import React, {
   useCallback,
   useEffect,
 } from "react";
-import { runCalculationEngine } from "@/lib/engine/calculationEngine";
+import {
+  distributeAnnualTarget,
+  runCalculationEngine,
+} from "@/lib/engine/calculationEngine";
 import {
   SCENARIO_PROG_2026_ID,
   SCENARIO_RKAP_2027_ID,
@@ -31,26 +34,31 @@ import {
   SEED_SCENARIOS,
 } from "@/lib/data/seedData";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
-import type {
-  AssetModule,
-  AssumptionItem,
-  AuditLogEntry,
-  CalculationEngineInput,
-  CalculationEngineOutput,
-  CoaAccount,
-  ExportLogEntry,
-  FiscalScenario,
-  LineItem,
-  LoanDrawdown,
-  LoanFacility,
-  OpeningBalance,
-  PayrollGroup,
-  ProjectionMethod,
-  UserProfile,
-  UserRole,
-  WhatIfAdjustments,
+import {
+  DEFAULT_FUNDING_POLICY,
+  MONTH_FULL_NAMES,
+  type AnnualDistributionMode,
+  type AssetModule,
+  type AssumptionItem,
+  type AuditLogEntry,
+  type CalculationEngineInput,
+  type CalculationEngineOutput,
+  type CoaAccount,
+  type DisplayUnit,
+  type ExportLogEntry,
+  type FiscalScenario,
+  type FundingPolicy,
+  type LineItem,
+  type LoanDrawdown,
+  type LoanFacility,
+  type OpeningBalance,
+  type PayrollGroup,
+  type ProjectionMethod,
+  type ScenarioVersionRecord,
+  type UserProfile,
+  type UserRole,
+  type WhatIfAdjustments,
 } from "@/lib/types/finance";
-import { MONTH_FULL_NAMES } from "@/lib/types/finance";
 
 export interface RealisasiImportResult {
   ok: boolean;
@@ -117,9 +125,30 @@ interface FinanceContextValue {
   addOrUpdateCoa: (acc: CoaAccount) => void;
 
   activeLineItems: LineItem[];
+  displayUnit: DisplayUnit;
+  setDisplayUnit: (unit: DisplayUnit) => void;
   updateCutoffMonth: (month: number) => void;
   toggleWithShl: (withShl: boolean) => void;
+  updateFundingPolicy: (partial: Partial<FundingPolicy>) => void;
+  updateOperationalVolume: (volumeTon: number) => void;
   updateLineItemCell: (lineItemId: string, monthIndex: number, amount: number) => void;
+  resetLineItemMonthToAuto: (lineItemId: string, monthIndex: number) => void;
+  applyAnnualTargetDistribution: (
+    lineItemId: string,
+    newAnnualTarget: number,
+    mode: AnnualDistributionMode
+  ) => void;
+  forkActiveScenario: (newName: string) => { ok: boolean; scenarioId?: string; message: string };
+  scenarioVersions: ScenarioVersionRecord[];
+  versionsLoading: boolean;
+  refreshVersions: () => Promise<void>;
+  publishImmutableVersion: (
+    label: string
+  ) => Promise<{ ok: boolean; version?: ScenarioVersionRecord; message: string }>;
+  finalizeVersion: (
+    versionId: string,
+    reason?: string
+  ) => Promise<{ ok: boolean; message: string }>;
   updateLineItemMethod: (
     lineItemId: string,
     method: ProjectionMethod,
@@ -289,6 +318,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [assumptions, setAssumptions] = useState<AssumptionItem[]>(SEED_ASSUMPTIONS);
 
   const [whatIf, setWhatIf] = useState<WhatIfAdjustments>({});
+  const [displayUnit, setDisplayUnit] = useState<DisplayUnit>("MILLION");
+  const [scenarioVersions, setScenarioVersions] = useState<ScenarioVersionRecord[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState<boolean>(false);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(
     supabaseConnected ? [] : SEED_AUDIT_LOGS
   );
@@ -936,6 +968,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         return; // Bulan realisasi yang sudah diimpor & terkunci tidak boleh diubah
       }
       const storageKey = getScenarioStorageKey(activeScenario);
+      const isForecastCell =
+        activeScenario.type === "RKAP" || monthIndex >= activeScenario.cutoff_month;
+
       setLineItemsByScenario((prev) => {
         const list = prev[storageKey] ?? [];
         const updated = list.map((item) => {
@@ -943,18 +978,272 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           const nextMonthly = [...item.monthly];
           const oldAmount = nextMonthly[monthIndex];
           nextMonthly[monthIndex] = amount;
+
+          const nextOverrides: (number | null)[] = Array.from({ length: 12 }, (_, idx) =>
+            item.manual_overrides?.[idx] ?? null
+          );
+          if (isForecastCell) {
+            nextOverrides[monthIndex] = amount; // D06: 0 is valid explicit manual override
+          }
+
           appendAudit(
-            "Ubah Nilai Bulanan",
+            isForecastCell ? "Manual Override Bulanan" : "Ubah Nilai Bulanan",
             `${item.item_name} (Bulan ${monthIndex + 1})`,
             { amount: oldAmount },
             { amount }
           );
-          return { ...item, monthly: nextMonthly };
+          return { ...item, monthly: nextMonthly, manual_overrides: nextOverrides };
         });
         return { ...prev, [storageKey]: updated };
       });
     },
     [canEditActiveScenario, activeScenario, lockedActualThroughMonth, getScenarioStorageKey, appendAudit]
+  );
+
+  const resetLineItemMonthToAuto = useCallback(
+    (lineItemId: string, monthIndex: number) => {
+      if (!canEditActiveScenario) return;
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setLineItemsByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((item) => {
+          if (item.id !== lineItemId) return item;
+          const nextOverrides: (number | null)[] = Array.from({ length: 12 }, (_, idx) =>
+            item.manual_overrides?.[idx] ?? null
+          );
+          nextOverrides[monthIndex] = null;
+          appendAudit(
+            "Reset ke Auto",
+            `${item.item_name} (Bulan ${monthIndex + 1})`,
+            { override: item.manual_overrides?.[monthIndex] ?? null },
+            { override: null }
+          );
+          return { ...item, manual_overrides: nextOverrides };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit]
+  );
+
+  const applyAnnualTargetDistribution = useCallback(
+    (lineItemId: string, newAnnualTarget: number, mode: AnnualDistributionMode) => {
+      if (!canEditActiveScenario) return;
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setLineItemsByScenario((prev) => {
+        const list = prev[storageKey] ?? [];
+        const updated = list.map((item) => {
+          if (item.id !== lineItemId) return item;
+          const nextOverrides = distributeAnnualTarget({
+            item,
+            newAnnualTarget,
+            mode,
+            scenarioType: activeScenario.type,
+            cutoffMonth: activeScenario.cutoff_month,
+          });
+          appendAudit(
+            "Distribusi Target Tahunan",
+            `${item.item_name} (${mode})`,
+            { annual: item.monthly.reduce((s, v) => s + v, 0) },
+            { newAnnualTarget, mode }
+          );
+          return { ...item, manual_overrides: nextOverrides };
+        });
+        return { ...prev, [storageKey]: updated };
+      });
+    },
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit]
+  );
+
+  const updateFundingPolicy = useCallback(
+    (partial: Partial<FundingPolicy>) => {
+      if (!canEditActiveScenario) return;
+      const currentPolicy = activeScenario.funding_policy ?? DEFAULT_FUNDING_POLICY;
+      const nextPolicy: FundingPolicy = {
+        autoProposeShl: partial.autoProposeShl ?? currentPolicy.autoProposeShl,
+        minCashRupiah: Math.max(0, partial.minCashRupiah ?? currentPolicy.minCashRupiah),
+        drawIncrementRupiah: Math.max(
+          1_000_000,
+          partial.drawIncrementRupiah ?? currentPolicy.drawIncrementRupiah
+        ),
+      };
+      setScenarios((prev) =>
+        prev.map((s) =>
+          s.id === activeScenario.id
+            ? { ...s, funding_policy: nextPolicy, updated_at: new Date().toISOString() }
+            : s
+        )
+      );
+      appendAudit("Ubah Kebijakan Auto-SHL (D03)", activeScenario.name, currentPolicy, nextPolicy);
+    },
+    [canEditActiveScenario, activeScenario, appendAudit]
+  );
+
+  const updateOperationalVolume = useCallback(
+    (volumeTon: number) => {
+      if (!canEditActiveScenario) return;
+      const safeVol = Math.max(0, Number.isFinite(volumeTon) ? volumeTon : 0);
+      setScenarios((prev) =>
+        prev.map((s) =>
+          s.id === activeScenario.id
+            ? { ...s, operational_volume_ton: safeVol, updated_at: new Date().toISOString() }
+            : s
+        )
+      );
+      appendAudit("Ubah Driver Volume (Ton)", activeScenario.name, { volume: activeScenario.operational_volume_ton }, { volume: safeVol });
+    },
+    [canEditActiveScenario, activeScenario, appendAudit]
+  );
+
+  const forkActiveScenario = useCallback(
+    (newName: string) => {
+      const cleanName = newName.trim();
+      if (cleanName.length < 3) {
+        return { ok: false, message: "Nama skenario fork minimal 3 karakter." };
+      }
+      const newId =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `fork-${Date.now()}`;
+      const srcKey = getScenarioStorageKey(activeScenario);
+      const forkedScenario: FiscalScenario = {
+        ...activeScenario,
+        id: newId,
+        name: cleanName,
+        status: "DRAFT",
+        base_scenario_id: activeScenario.id,
+        assumption_version: 1,
+        revision: 1,
+        finalized_by: null,
+        finalized_at: null,
+        updated_at: new Date().toISOString(),
+      };
+
+      const cloneLineItems = (lineItemsByScenario[srcKey] ?? []).map((li) => ({
+        ...li,
+        scenario_id: newId,
+        monthly: [...li.monthly],
+        auto_monthly: li.auto_monthly ? [...li.auto_monthly] : undefined,
+        manual_overrides: li.manual_overrides ? [...li.manual_overrides] : undefined,
+      }));
+      const cloneFacs = (facilitiesByScenario[srcKey] ?? []).map((f) => ({
+        ...f,
+        scenario_id: newId,
+      }));
+      const cloneDraws = (drawdownsByScenario[srcKey] ?? []).map((d) => ({ ...d }));
+      const clonePayroll = (payrollByScenario[srcKey] ?? []).map((p) => ({
+        ...p,
+        scenario_id: newId,
+      }));
+      const cloneOpening = (openingBalancesByScenario[srcKey] ?? []).map((ob) => ({ ...ob }));
+
+      setScenarios((prev) => [...prev, forkedScenario]);
+      setLineItemsByScenario((prev) => ({ ...prev, [newId]: cloneLineItems }));
+      setFacilitiesByScenario((prev) => ({ ...prev, [newId]: cloneFacs }));
+      setDrawdownsByScenario((prev) => ({ ...prev, [newId]: cloneDraws }));
+      setPayrollByScenario((prev) => ({ ...prev, [newId]: clonePayroll }));
+      setOpeningBalancesByScenario((prev) => ({ ...prev, [newId]: cloneOpening }));
+      setBeginningCashByScenario((prev) => ({
+        ...prev,
+        [newId]: prev[srcKey] ?? 12_194_555,
+      }));
+      setActiveScenarioId(newId);
+      appendAudit("Fork Skenario Draft Baru", cleanName, { parent: activeScenario.name }, { newId });
+      return {
+        ok: true,
+        scenarioId: newId,
+        message: `Draft baru "${cleanName}" berhasil di-fork dari ${activeScenario.name}.`,
+      };
+    },
+    [
+      activeScenario,
+      getScenarioStorageKey,
+      lineItemsByScenario,
+      facilitiesByScenario,
+      drawdownsByScenario,
+      payrollByScenario,
+      openingBalancesByScenario,
+      appendAudit,
+    ]
+  );
+
+  const refreshVersions = useCallback(async () => {
+    setVersionsLoading(true);
+    try {
+      const res = await fetch("/api/versions", { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as { versions?: ScenarioVersionRecord[] };
+        if (Array.isArray(data.versions)) {
+          setScenarioVersions(data.versions);
+        }
+      }
+    } catch {
+      // ignore network error in offline mode
+    } finally {
+      setVersionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!authLoading && currentUser.id !== "unauthenticated") {
+      void refreshVersions();
+    }
+  }, [authLoading, currentUser.id, refreshVersions]);
+
+  const publishImmutableVersion = useCallback(
+    async (label: string) => {
+      try {
+        const res = await fetch("/api/versions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            engineInput: activeEngineInput,
+            label: label.trim() || `${activeScenario.name} Snapshot`,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { ok: false, message: data.error ?? "Gagal memproses & menyimpan versi snapshot." };
+        }
+        const created = data.version as ScenarioVersionRecord;
+        setScenarioVersions((prev) => [created, ...prev.filter((v) => v.id !== created.id)]);
+        if (supabaseConnected) {
+          void refreshSupabaseData();
+        }
+        return {
+          ok: true,
+          version: created,
+          message: `Versi ${created.version_code} tersimpan immutable dengan ${created.formula_count} sel formula Excel hidup (SHA-256: ${created.artifact_sha256?.slice(0, 10) ?? "-"}).`,
+        };
+      } catch {
+        return { ok: false, message: "Gagal menghubungi server untuk menyimpan versi." };
+      }
+    },
+    [activeEngineInput, activeScenario.name, supabaseConnected, refreshSupabaseData]
+  );
+
+  const finalizeVersion = useCallback(
+    async (versionId: string, reason?: string) => {
+      try {
+        const res = await fetch(`/api/versions/${versionId}/finalize`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { ok: false, message: data.error ?? "Gagal memfinalkan versi." };
+        }
+        await refreshVersions();
+        if (supabaseConnected) {
+          void refreshSupabaseData();
+        }
+        return { ok: true, message: data.message ?? "Versi ditetapkan sebagai Final." };
+      } catch {
+        return { ok: false, message: "Gagal menghubungi server untuk finalisasi versi." };
+      }
+    },
+    [refreshVersions, supabaseConnected, refreshSupabaseData]
   );
 
   const updateLineItemAnnualBudget = useCallback(
@@ -1713,9 +2002,21 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     coaAccounts,
     addOrUpdateCoa,
     activeLineItems,
+    displayUnit,
+    setDisplayUnit,
     updateCutoffMonth,
     toggleWithShl,
+    updateFundingPolicy,
+    updateOperationalVolume,
     updateLineItemCell,
+    resetLineItemMonthToAuto,
+    applyAnnualTargetDistribution,
+    forkActiveScenario,
+    scenarioVersions,
+    versionsLoading,
+    refreshVersions,
+    publishImmutableVersion,
+    finalizeVersion,
     updateLineItemMethod,
     applyImportedRealisasi,
     lockedActualThroughMonth,

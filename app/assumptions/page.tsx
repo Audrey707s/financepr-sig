@@ -15,7 +15,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { useFinance } from "@/components/providers/FinanceProvider";
-import { MONTH_NAMES } from "@/lib/types/finance";
+import { DEFAULT_FUNDING_POLICY, MONTH_NAMES } from "@/lib/types/finance";
 import { formatMillions, formatRupiah } from "@/lib/utils/format";
 
 type TabId = "bunga" | "gaji" | "capex" | "amortisasi" | "dampak";
@@ -41,7 +41,11 @@ export default function AssumptionsPage() {
     updateAssetModulePercentage,
     updateAssetModuleEconomicImpact,
     toggleWithShl,
+    updateFundingPolicy,
+    updateOperationalVolume,
   } = useFinance();
+
+  const fundingPolicy = activeScenario.funding_policy ?? DEFAULT_FUNDING_POLICY;
 
   const [tab, setTab] = useState<TabId>("bunga");
   const [showVersionHistory, setShowVersionHistory] = useState(false);
@@ -198,6 +202,84 @@ export default function AssumptionsPage() {
       {/* TAB 1: BUNGA SHL & NP */}
       {tab === "bunga" && (
         <div className="space-y-4">
+          {/* D03 Auto-SHL Cash-Deficit Policy & D05 Operational Volume Driver */}
+          <div className="bg-white rounded-xl border border-[#DDE5E1] p-4 shadow-card">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#0B2E24]">
+                  Kebijakan Pendanaan Auto-SHL (D03) &amp; Driver Volume (D05)
+                </h2>
+                <p className="text-xs text-[#5E826E]">
+                  Aktifkan Auto-SHL agar defisit kas bulanan otomatis mengusulkan pencairan SHL (kelipatan Rp 500 jt, min. kas Rp 0). NP selalu berdasarkan input manual.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#0F4C3A] cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canEditActiveScenario}
+                  checked={fundingPolicy.autoProposeShl}
+                  onChange={(e) =>
+                    updateFundingPolicy({ autoProposeShl: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-[#0F4C3A]"
+                />
+                <span>Aktifkan Usulan SHL Otomatis</span>
+              </label>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="rounded-lg bg-[#F5F8F6] border border-[#E2EAE5] p-3">
+                <label className="block text-[11px] font-semibold text-[#476056] mb-1">
+                  Minimum Kas Kebijakan (Rp)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={50_000_000}
+                  disabled={!canEditActiveScenario}
+                  value={fundingPolicy.minCashRupiah}
+                  onChange={(e) =>
+                    updateFundingPolicy({ minCashRupiah: Number(e.target.value) || 0 })
+                  }
+                  className="w-full rounded-md border border-[#C6D6CE] bg-white px-2.5 py-1.5 font-mono-num text-[#0F241D]"
+                />
+              </div>
+              <div className="rounded-lg bg-[#F5F8F6] border border-[#E2EAE5] p-3">
+                <label className="block text-[11px] font-semibold text-[#476056] mb-1">
+                  Kelipatan Pencairan SHL (Rp)
+                </label>
+                <input
+                  type="number"
+                  min={1_000_000}
+                  step={50_000_000}
+                  disabled={!canEditActiveScenario}
+                  value={fundingPolicy.drawIncrementRupiah}
+                  onChange={(e) =>
+                    updateFundingPolicy({
+                      drawIncrementRupiah: Math.max(1_000_000, Number(e.target.value) || 500_000_000),
+                    })
+                  }
+                  className="w-full rounded-md border border-[#C6D6CE] bg-white px-2.5 py-1.5 font-mono-num text-[#0F241D]"
+                />
+              </div>
+              <div className="rounded-lg bg-[#F5F8F6] border border-[#E2EAE5] p-3">
+                <label className="block text-[11px] font-semibold text-[#476056] mb-1">
+                  Volume Penjualan Tahunan (Ton)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={1000}
+                  disabled={!canEditActiveScenario}
+                  value={activeResult.pl.volumeTon}
+                  onChange={(e) =>
+                    updateOperationalVolume(Number(e.target.value) || 0)
+                  }
+                  className="w-full rounded-md border border-[#C6D6CE] bg-white px-2.5 py-1.5 font-mono-num text-[#0F241D]"
+                />
+              </div>
+            </div>
+          </div>
+
           <div className="bg-white rounded-xl border border-[#DDE5E1] shadow-card overflow-hidden">
             <div className="p-4 border-b border-[#EDF2EF] flex flex-wrap items-center justify-between gap-3">
               <div>

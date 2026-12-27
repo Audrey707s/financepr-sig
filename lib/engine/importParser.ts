@@ -1,10 +1,20 @@
 import ExcelJS from "exceljs";
 
+export type ImportInputMode = "MOVEMENT" | "YTD";
+export type ImportUnit = "IDR" | "THOUSAND" | "MILLION";
+
+export interface RealisasiParseOptions {
+  inputMode?: ImportInputMode;
+  unit?: ImportUnit;
+  cutoffMonth?: number; // optional explicit cutoff for YTD differencing
+}
+
 export interface ParsedRealisasiRow {
   rowNumber: number;
   account_code: string;
   item_name: string;
-  monthly: number[]; // length 12, full Rupiah
+  cost_group?: string;
+  monthly: number[]; // length 12, normalized full Rupiah (MOVEMENT)
 }
 
 export interface ParsedBudgetRow {
@@ -24,6 +34,10 @@ export interface ImportParseResult {
   valid: boolean;
   rows: ParsedRealisasiRow[];
   errors: ImportValidationError[];
+  inputMode?: ImportInputMode;
+  unit?: ImportUnit;
+  detectedCutoffMonth?: number;
+  monthlyTotals?: number[];
 }
 
 export interface BudgetImportParseResult {
@@ -32,7 +46,71 @@ export interface BudgetImportParseResult {
   errors: ImportValidationError[];
 }
 
+export const MAX_IMPORT_FILE_BYTES = 15 * 1024 * 1024; // 15 MB safety cap (Blueprint NFR-06)
 const GL_8_DIGIT_REGEX = /^[0-9]{8}$/;
+
+/**
+ * Neutralizes CSV / Excel formula injection characters (=, +, -, @, tab, CR) on text cells.
+ * Keeps genuine numbers untouched; only applied to string fields.
+ */
+export function sanitizeSpreadsheetText(value: string): string {
+  const trimmed = value.trim();
+  if (/^[=+\-@\t\r]/.test(trimmed)) {
+    return `'${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function getUnitMultiplier(unit: ImportUnit = "IDR"): number {
+  if (unit === "MILLION") return 1_000_000;
+  if (unit === "THOUSAND") return 1_000;
+  return 1;
+}
+
+/**
+ * D02 / §4.1: Converts cumulative YTD values into monthly movements:
+ *   Jan = YTD[0], Month m = YTD[m] - YTD[m-1] for m <= cutoffIdx.
+ *   Months after cutoff remain 0 (never produces phantom negative reversal on trailing zero months).
+ */
+export function convertYtdToMonthlyMovements(
+  ytdMonthly: number[],
+  cutoffMonth?: number
+): number[] {
+  const padded = [...ytdMonthly];
+  while (padded.length < 12) padded.push(0);
+
+  let effectiveCutoff = cutoffMonth ?? 0;
+  if (!effectiveCutoff) {
+    for (let m = 11; m >= 0; m--) {
+      if (Math.abs(padded[m]) > 1e-9) {
+        effectiveCutoff = m + 1;
+        break;
+      }
+    }
+  }
+
+  const movement = new Array<number>(12).fill(0);
+  for (let m = 0; m < effectiveCutoff; m++) {
+    movement[m] = m === 0 ? padded[0] : padded[m] - padded[m - 1];
+  }
+  return movement;
+}
+
+/**
+ * Inspects raw XLSX bytes for disallowed macro/VBA payloads (NFR-06 safe import).
+ */
+export function hasDisallowedMacroPayload(buffer: ArrayBuffer): boolean {
+  const bytes = new Uint8Array(buffer);
+  // Check PK zip magic header (0x50 0x4B)
+  if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    return true;
+  }
+  const textSample = new TextDecoder("latin1").decode(bytes);
+  if (textSample.includes("vbaProject.bin") || textSample.includes("xl/macrosheets")) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Splits a single CSV line respecting double-quoted fields (e.g. "Pengurusan laporan, amdal").
@@ -70,11 +148,37 @@ function parseExcelNumericCell(cellVal: ExcelJS.CellValue): number {
   return Number(cellVal);
 }
 
+function computeDetectedCutoffAndTotals(rows: ParsedRealisasiRow[]): {
+  detectedCutoffMonth: number;
+  monthlyTotals: number[];
+} {
+  const monthlyTotals = new Array<number>(12).fill(0);
+  let detectedCutoffMonth = 0;
+  for (const r of rows) {
+    for (let m = 0; m < 12; m++) {
+      const val = r.monthly[m] ?? 0;
+      monthlyTotals[m] += val;
+      if (Math.abs(val) > 1e-9 && m + 1 > detectedCutoffMonth) {
+        detectedCutoffMonth = m + 1;
+      }
+    }
+  }
+  return { detectedCutoffMonth, monthlyTotals };
+}
+
 /**
  * Validates and parses monthly matrix CSV text:
  * Header: account_code,item_name,Jan,Feb,Mar,Apr,Mei,Jun,Jul,Agu,Sep,Okt,Nov,Des
+ * Supports MOVEMENT (default) and YTD cumulative differencing, plus unit normalization (IDR/THOUSAND/MILLION).
  */
-export function parseRealisasiCsv(csvText: string): ImportParseResult {
+export function parseRealisasiCsv(
+  csvText: string,
+  options?: RealisasiParseOptions
+): ImportParseResult {
+  const inputMode: ImportInputMode = options?.inputMode ?? "MOVEMENT";
+  const unit: ImportUnit = options?.unit ?? "IDR";
+  const unitMult = getUnitMultiplier(unit);
+
   const lines = csvText
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -123,7 +227,7 @@ export function parseRealisasiCsv(csvText: string): ImportParseResult {
       continue;
     }
 
-    const monthly: number[] = [];
+    const rawMonthly: number[] = [];
     for (let m = 0; m < 12; m++) {
       const raw = cols[2 + m] ?? "0";
       const cleaned = raw === "" || raw === "-" ? "0" : raw.replace(/\s/g, "");
@@ -134,29 +238,90 @@ export function parseRealisasiCsv(csvText: string): ImportParseResult {
           field: `Bulan ${m + 1}`,
           message: `Nilai "${raw}" pada bulan ${m + 1} bukan angka Rupiah yang valid.`,
         });
-        monthly.push(0);
+        rawMonthly.push(0);
       } else {
-        monthly.push(num);
+        rawMonthly.push(num * unitMult);
       }
     }
 
-    rows.push({ rowNumber, account_code: accountCode, item_name: itemName, monthly });
+    const monthly =
+      inputMode === "YTD"
+        ? convertYtdToMonthlyMovements(rawMonthly, options?.cutoffMonth)
+        : rawMonthly;
+
+    rows.push({
+      rowNumber,
+      account_code: accountCode,
+      item_name: sanitizeSpreadsheetText(itemName),
+      monthly,
+    });
   }
+
+  const { detectedCutoffMonth, monthlyTotals } = computeDetectedCutoffAndTotals(rows);
 
   return {
     valid: errors.length === 0,
     rows: errors.length === 0 ? rows : [],
     errors,
+    inputMode,
+    unit,
+    detectedCutoffMonth,
+    monthlyTotals,
   };
 }
 
 /**
  * Validates and parses monthly matrix XLSX buffer using exceljs.
+ * Supports:
+ * - Standard 14-column FinancePR template (col 1 = GL, col 2 = item_name, col 3..14 = Jan..Des)
+ * - Legacy `real upto 8` layout (col 1 = GL, col 2 = Activity RKAP, col 3 = Grouping CS, col 4..11+ = Jan..Des,
+ *   automatically skipping summary/control rows like TOTAL without error and preserving duplicate GL 63130011 across distinct activities!)
  */
-export async function parseRealisasiXlsx(buffer: ArrayBuffer): Promise<ImportParseResult> {
+export async function parseRealisasiXlsx(
+  buffer: ArrayBuffer,
+  options?: RealisasiParseOptions
+): Promise<ImportParseResult> {
+  const inputMode: ImportInputMode = options?.inputMode ?? "MOVEMENT";
+  const unit: ImportUnit = options?.unit ?? "IDR";
+  const unitMult = getUnitMultiplier(unit);
+
+  if (buffer.byteLength > MAX_IMPORT_FILE_BYTES) {
+    return {
+      valid: false,
+      rows: [],
+      errors: [
+        {
+          rowNumber: 0,
+          field: "file",
+          message: "Ukuran file melebihi batas aman 15 MB.",
+        },
+      ],
+    };
+  }
+
+  if (hasDisallowedMacroPayload(buffer)) {
+    return {
+      valid: false,
+      rows: [],
+      errors: [
+        {
+          rowNumber: 0,
+          field: "file",
+          message:
+            "File XLSX tidak valid atau mengandung macro/VBA yang tidak diizinkan demi keamanan.",
+        },
+      ],
+    };
+  }
+
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buffer);
-  const ws = wb.worksheets[0];
+
+  // Prefer legacy `real upto ...` sheet if present, otherwise first worksheet
+  const ws =
+    wb.worksheets.find((s) => s.name.toLowerCase().includes("real upto")) ??
+    wb.worksheets[0];
+
   if (!ws) {
     return {
       valid: false,
@@ -165,6 +330,13 @@ export async function parseRealisasiXlsx(buffer: ArrayBuffer): Promise<ImportPar
     };
   }
 
+  // Detect whether col 3 is a Grouping/Cost-Group text column (legacy Real upto 8: A=GL, B=Activity, C=Grouping, D..=Months)
+  const headerRow = ws.getRow(1);
+  const h3 = String(headerRow.getCell(3).value ?? "").toLowerCase();
+  const isLegacyGroupedLayout =
+    h3.includes("group") || h3.includes("cs") || h3.includes("kategori");
+  const monthStartCol = isLegacyGroupedLayout ? 4 : 3;
+
   const rows: ParsedRealisasiRow[] = [];
   const errors: ImportValidationError[] = [];
 
@@ -172,8 +344,25 @@ export async function parseRealisasiXlsx(buffer: ArrayBuffer): Promise<ImportPar
     if (rowNumber === 1) return; // skip header
     const accountCode = String(row.getCell(1).value ?? "").trim();
     const itemName = String(row.getCell(2).value ?? "").trim();
+    const costGroup = isLegacyGroupedLayout
+      ? String(row.getCell(3).value ?? "").trim()
+      : undefined;
 
     if (!accountCode && !itemName) return; // ignore trailing blank rows
+
+    // Skip explicit control/subtotal rows in legacy workbooks (e.g. "TOTAL", "CONTROL", "SELISIH")
+    const combinedLabel = `${accountCode} ${itemName}`.toLowerCase();
+    if (
+      isLegacyGroupedLayout &&
+      !GL_8_DIGIT_REGEX.test(accountCode) &&
+      (accountCode === "" ||
+        combinedLabel.includes("total") ||
+        combinedLabel.includes("jumlah") ||
+        combinedLabel.includes("selisih") ||
+        combinedLabel.includes("kontrol"))
+    ) {
+      return;
+    }
 
     if (!GL_8_DIGIT_REGEX.test(accountCode)) {
       errors.push({
@@ -191,9 +380,9 @@ export async function parseRealisasiXlsx(buffer: ArrayBuffer): Promise<ImportPar
       });
     }
 
-    const monthly: number[] = [];
+    const rawMonthly: number[] = [];
     for (let m = 0; m < 12; m++) {
-      const num = parseExcelNumericCell(row.getCell(3 + m).value);
+      const num = parseExcelNumericCell(row.getCell(monthStartCol + m).value);
 
       if (!Number.isFinite(num)) {
         errors.push({
@@ -201,23 +390,40 @@ export async function parseRealisasiXlsx(buffer: ArrayBuffer): Promise<ImportPar
           field: `Bulan ${m + 1}`,
           message: `Nilai pada bulan ${m + 1} bukan angka Rupiah penuh yang valid.`,
         });
-        monthly.push(0);
+        rawMonthly.push(0);
       } else {
-        monthly.push(num);
+        rawMonthly.push(num * unitMult);
       }
     }
 
-    rows.push({ rowNumber, account_code: accountCode, item_name: itemName, monthly });
+    const monthly =
+      inputMode === "YTD"
+        ? convertYtdToMonthlyMovements(rawMonthly, options?.cutoffMonth)
+        : rawMonthly;
+
+    rows.push({
+      rowNumber,
+      account_code: accountCode,
+      item_name: sanitizeSpreadsheetText(itemName),
+      cost_group: costGroup ? sanitizeSpreadsheetText(costGroup) : undefined,
+      monthly,
+    });
   });
 
   if (rows.length === 0 && errors.length === 0) {
     errors.push({ rowNumber: 2, field: "file", message: "Tidak ada baris data realisasi ditemukan." });
   }
 
+  const { detectedCutoffMonth, monthlyTotals } = computeDetectedCutoffAndTotals(rows);
+
   return {
     valid: errors.length === 0,
     rows: errors.length === 0 ? rows : [],
     errors,
+    inputMode,
+    unit,
+    detectedCutoffMonth,
+    monthlyTotals,
   };
 }
 
@@ -289,7 +495,7 @@ export function parseBudgetCsv(csvText: string): BudgetImportParseResult {
     rows.push({
       rowNumber,
       account_code: accountCode,
-      item_name: itemName,
+      item_name: sanitizeSpreadsheetText(itemName),
       annual_budget: num,
     });
   }
@@ -306,6 +512,27 @@ export function parseBudgetCsv(csvText: string): BudgetImportParseResult {
  * Header: account_code, item_name, annual_budget
  */
 export async function parseBudgetXlsx(buffer: ArrayBuffer): Promise<BudgetImportParseResult> {
+  if (buffer.byteLength > MAX_IMPORT_FILE_BYTES) {
+    return {
+      valid: false,
+      rows: [],
+      errors: [{ rowNumber: 0, field: "file", message: "Ukuran file melebihi batas aman 15 MB." }],
+    };
+  }
+  if (hasDisallowedMacroPayload(buffer)) {
+    return {
+      valid: false,
+      rows: [],
+      errors: [
+        {
+          rowNumber: 0,
+          field: "file",
+          message: "File XLSX tidak valid atau mengandung macro/VBA yang tidak diizinkan.",
+        },
+      ],
+    };
+  }
+
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buffer);
   const ws = wb.worksheets[0];
@@ -356,7 +583,7 @@ export async function parseBudgetXlsx(buffer: ArrayBuffer): Promise<BudgetImport
     rows.push({
       rowNumber,
       account_code: accountCode,
-      item_name: itemName,
+      item_name: sanitizeSpreadsheetText(itemName),
       annual_budget: num,
     });
   });
@@ -392,8 +619,10 @@ export function generateBudgetCsvTemplate(
   items?: Array<{ debit_account: string | null; item_name: string; annual_budget: number }>
 ): string {
   const header = "account_code,item_name,annual_budget";
-  const escapeCsv = (val: string) =>
-    val.includes(",") || val.includes('"') ? `"${val.replace(/"/g, '""')}"` : val;
+  const escapeCsv = (val: string) => {
+    const safe = sanitizeSpreadsheetText(val);
+    return safe.includes(",") || safe.includes('"') ? `"${safe.replace(/"/g, '""')}"` : safe;
+  };
 
   if (items && items.length > 0) {
     const rows = items

@@ -19,8 +19,8 @@ export default function ExportPage() {
   const progScenario = scenarios.find((s) => s.type === "PROGNOSA") ?? scenarios[0];
   const rkapScenario = scenarios.find((s) => s.type === "RKAP") ?? scenarios[1] ?? scenarios[0];
 
-  const [progSheets, setProgSheets] = useState<string[]>(["PL", "CF", "Neraca", "Prog", "TB"]);
-  const [rkapSheets, setRkapSheets] = useState<string[]>(["PL", "CF", "Neraca", "RKAP", "TB"]);
+  const [progSheets, setProgSheets] = useState<string[]>(["ALL"]);
+  const [rkapSheets, setRkapSheets] = useState<string[]>(["ALL"]);
   const [loadingType, setLoadingType] = useState<"PROGNOSA" | "RKAP" | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -70,6 +70,8 @@ export default function ExportPage() {
           : `RKAP_${targetScenario.year}.xlsx`;
 
       const fileName = res.headers.get("X-Export-Filename") ?? defaultName;
+      const sha256 = res.headers.get("X-Artifact-SHA256");
+      const formulaCount = Number(res.headers.get("X-Artifact-Formula-Count") ?? 0);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -83,10 +85,15 @@ export default function ExportPage() {
         export_type: type,
         file_name: fileName,
         sheets_included: sheets,
+        sha256,
+        formula_count: formulaCount,
         created_by_name: currentUser.name,
       });
 
-      setFeedback({ ok: true, text: `File ${fileName} berhasil disusun dan diunduh.` });
+      setFeedback({
+        ok: true,
+        text: `File ${fileName} berhasil disusun (${formulaCount} sel formula hidup, 0 external links, SHA-256: ${sha256?.slice(0, 12) ?? "-"}).`,
+      });
     } finally {
       setLoadingType(null);
     }
@@ -148,7 +155,7 @@ export default function ExportPage() {
           <div>
             <div className="text-xs font-semibold text-[#476056] mb-2">Lembar Kerja:</div>
             <div className="flex flex-wrap gap-2">
-              {["PL", "CF", "Neraca", "Prog", "TB"].map((s) => (
+              {["ALL", "PL", "CF", "Neraca", "Prog", "TB", "Bunga_Funding", "Kontrol"].map((s) => (
                 <label
                   key={s}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F5F8F6] border border-[#DDE5E1] text-xs font-medium cursor-pointer"
@@ -194,7 +201,7 @@ export default function ExportPage() {
           <div>
             <div className="text-xs font-semibold text-[#476056] mb-2">Lembar Kerja:</div>
             <div className="flex flex-wrap gap-2">
-              {["PL", "CF", "Neraca", "RKAP", "TB"].map((s) => (
+              {["ALL", "PL", "CF", "Neraca", "RKAP", "TB", "Bunga_Funding", "Kontrol"].map((s) => (
                 <label
                   key={s}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F5F8F6] border border-[#DDE5E1] text-xs font-medium cursor-pointer"

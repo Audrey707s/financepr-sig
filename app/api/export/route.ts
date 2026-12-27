@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { runCalculationEngine } from "@/lib/engine/calculationEngine";
@@ -5,6 +6,7 @@ import {
   buildExportFileName,
   generateFinanceWorkbookBuffer,
 } from "@/lib/export/excelGenerator";
+import { validateGeneratedWorkbook } from "@/lib/export/workbookValidator";
 import {
   createServerSupabaseClient,
   isServerSupabaseConfigured,
@@ -14,6 +16,7 @@ import type { CalculationEngineInput, UserRole } from "@/lib/types/finance";
 const exportRequestSchema = z.object({
   engineInput: z.any(),
   sheets: z.array(z.string()).min(1),
+  versionCode: z.string().optional(),
   actorRole: z.enum(["SPECTATOR", "ACCOUNTING", "ADMIN"]).optional(),
   actorName: z.string().optional(),
 });
@@ -24,19 +27,20 @@ export async function POST(request: NextRequest) {
     const parsed = exportRequestSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
-        { error: "Payload export tidak valid.", details: parsed.error.flatten() },
+        { error: "Payload export tidak valid.", code: "INVALID_PAYLOAD", details: parsed.error.flatten() },
         { status: 400 }
       );
     }
 
-    const { engineInput, sheets, actorRole, actorName } = parsed.data as {
+    const { engineInput, sheets, versionCode, actorRole, actorName } = parsed.data as {
       engineInput: CalculationEngineInput;
       sheets: string[];
+      versionCode?: string;
       actorRole?: UserRole;
       actorName?: string;
     };
 
-    // Enforce RBAC on Server: Spectator is strictly forbidden from exporting
+    // Enforce RBAC on Server: Spectator is strictly forbidden from generating/exporting ad-hoc drafts
     let effectiveRole: UserRole = actorRole ?? "SPECTATOR";
     let effectiveActorId: string | null = null;
     let effectiveActorName = actorName ?? "Pengguna";
@@ -48,7 +52,7 @@ export async function POST(request: NextRequest) {
           data: { user },
         } = await supabase.auth.getUser();
         if (!user) {
-          return NextResponse.json({ error: "Sesi tidak terautentikasi." }, { status: 401 });
+          return NextResponse.json({ error: "Sesi tidak terautentikasi.", code: "UNAUTHORIZED" }, { status: 401 });
         }
         const { data: profile, error: profileError } = await supabase
           .from("profiles")
@@ -56,24 +60,11 @@ export async function POST(request: NextRequest) {
           .eq("id", user.id)
           .maybeSingle();
 
-        if (profileError) {
-          console.error("Export profile lookup error:", profileError);
+        if (profileError || !profile || !profile.is_active || !profile.role) {
           return NextResponse.json(
-            { error: `Gagal membaca profil akun: ${profileError.message}` },
+            { error: "Profil akun tidak aktif atau belum memiliki role.", code: "FORBIDDEN" },
             { status: 403 }
           );
-        }
-        if (!profile) {
-          return NextResponse.json(
-            {
-              error:
-                "Profil akun belum terdaftar di tabel public.profiles. Pastikan user dibuat setelah migrasi 0001_initial_schema.sql atau sisipkan profil ke public.profiles.",
-            },
-            { status: 403 }
-          );
-        }
-        if (!profile.is_active) {
-          return NextResponse.json({ error: "Akun Anda berstatus nonaktif." }, { status: 403 });
         }
         effectiveRole = profile.role as UserRole;
         effectiveActorId = profile.id;
@@ -83,19 +74,40 @@ export async function POST(request: NextRequest) {
 
     if (effectiveRole === "SPECTATOR") {
       return NextResponse.json(
-        { error: "Akses ditolak: Role Spectator tidak memiliki izin Export Excel." },
+        { error: "Akses ditolak: Role Spectator tidak memiliki izin Export Excel.", code: "FORBIDDEN" },
         { status: 403 }
       );
     }
 
     // Re-run pure calculation engine on the server for integrity
+    const inputHash = crypto
+      .createHash("sha256")
+      .update(JSON.stringify(engineInput))
+      .digest("hex");
     const result = runCalculationEngine(engineInput);
-    const fileName = buildExportFileName(engineInput.scenario);
+    const fileName = buildExportFileName(engineInput.scenario, versionCode);
+
     const buffer = await generateFinanceWorkbookBuffer({
       scenario: engineInput.scenario,
       result,
       sheets,
+      engineInput,
+      versionCode,
+      inputHash,
     });
+
+    // FR-17 Release Gate: verify native formulas, zero external links, zero macros, zero #REF!
+    const qa = await validateGeneratedWorkbook(buffer, { requireMinFormulas: 10 });
+    if (!qa.valid) {
+      return NextResponse.json(
+        {
+          error: `Validasi workbook gagal: ${qa.reasons.join(" ")}`,
+          code: "ARTIFACT_VALIDATION_FAILED",
+          validation: qa,
+        },
+        { status: 422 }
+      );
+    }
 
     // Archive privately to Supabase Storage & log to export_logs + audit_logs
     if (isServerSupabaseConfigured()) {
@@ -115,7 +127,7 @@ export async function POST(request: NextRequest) {
           export_type: engineInput.scenario.type,
           file_name: fileName,
           storage_path: storagePath,
-          sheets_included: sheets,
+          sheets_included: qa.sheetNames,
           created_by: effectiveActorId,
           created_by_name: effectiveActorName,
         });
@@ -123,10 +135,15 @@ export async function POST(request: NextRequest) {
         await supabase.from("audit_logs").insert({
           actor_id: effectiveActorId,
           actor_name: effectiveActorName,
-          action: "Export Excel",
+          action: "Export Excel Formula Hidup",
           object: fileName,
           old_value: null,
-          new_value: { scenario_id: engineInput.scenario.id, sheets },
+          new_value: {
+            scenario_id: engineInput.scenario.id,
+            sheets: qa.sheetNames,
+            formula_count: qa.formulaCount,
+            sha256: qa.sha256,
+          },
         });
       }
     }
@@ -138,12 +155,14 @@ export async function POST(request: NextRequest) {
           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "Content-Disposition": `attachment; filename="${fileName}"`,
         "X-Export-Filename": fileName,
+        "X-Artifact-SHA256": qa.sha256,
+        "X-Artifact-Formula-Count": String(qa.formulaCount),
       },
     });
   } catch (err) {
     console.error("Export error:", err);
     return NextResponse.json(
-      { error: "Gagal menyusun file Excel export." },
+      { error: "Gagal menyusun file Excel export.", code: "EXPORT_FAILED" },
       { status: 500 }
     );
   }

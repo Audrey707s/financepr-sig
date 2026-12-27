@@ -15,10 +15,16 @@ import {
 } from "lucide-react";
 import { useFinance } from "@/components/providers/FinanceProvider";
 import { MONTH_FULL_NAMES, MONTH_NAMES } from "@/lib/types/finance";
-import { formatMillions } from "@/lib/utils/format";
+import {
+  formatDisplayFromMillions,
+  formatMillions,
+  formatPercent,
+  formatRupiah,
+  getDisplayUnitLabel,
+} from "@/lib/utils/format";
 
 export default function DashboardPage() {
-  const { activeScenario, activeResult, prog2026Result, rkap2027Result } = useFinance();
+  const { activeScenario, activeResult, prog2026Result, rkap2027Result, displayUnit } = useFinance();
 
   const kpis = [
     {
@@ -329,15 +335,101 @@ export default function DashboardPage() {
 
           <div className="pt-4 mt-4 border-t border-[#F0F4F2] flex items-center justify-between text-xs">
             <span className="text-[#5E826E]">
-              Kas Akhir: <strong className="font-mono-num text-[#0F4C3A]">Rp {formatMillions(activeResult.cf.yearEndCash, 2)} jt</strong>
+              Kas Akhir: <strong className="font-mono-num text-[#0F4C3A]">{formatDisplayFromMillions(activeResult.cf.yearEndCash, displayUnit, 2)} ({getDisplayUnitLabel(displayUnit)})</strong>
             </span>
             <Link
-              href="/export"
+              href="/versions"
               className="inline-flex items-center gap-1 font-semibold text-[#0F4C3A] hover:underline"
             >
-              Pusat Export Excel <ArrowRight className="w-3.5 h-3.5" />
+              Riwayat &amp; Arsip Versi <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           </div>
+        </div>
+      </div>
+
+      {/* Operational KPIs (§7.5) & Blueprint Reconciliation Scorecard (§7) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-5 bg-white rounded-xl border border-[#DDE5E1] p-5 shadow-card space-y-3">
+          <h2 className="text-sm font-bold text-[#0B2E24]">Rasio Operasional &amp; Margin (§7.5)</h2>
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="rounded-lg bg-[#F5F8F6] border border-[#E2EAE5] p-3">
+              <div className="text-[#5E826E]">Volume Operasional</div>
+              <div className="text-base font-bold font-mono-num text-[#0B2E24] mt-0.5">
+                {formatRupiah(activeResult.pl.volumeTon)} ton
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#F5F8F6] border border-[#E2EAE5] p-3">
+              <div className="text-[#5E826E]">Weighted ASP</div>
+              <div className="text-base font-bold font-mono-num text-[#0B2E24] mt-0.5">
+                {activeResult.pl.weightedAspRupiah !== null
+                  ? `Rp ${formatRupiah(activeResult.pl.weightedAspRupiah)}/t`
+                  : "N/A"}
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#F5F8F6] border border-[#E2EAE5] p-3">
+              <div className="text-[#5E826E]">Gross Margin</div>
+              <div className="text-base font-bold font-mono-num text-[#0F4C3A] mt-0.5">
+                {formatPercent(activeResult.pl.grossMarginPct, 2)}
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#F5F8F6] border border-[#E2EAE5] p-3">
+              <div className="text-[#5E826E]">EBITDA Margin</div>
+              <div
+                className={`text-base font-bold font-mono-num mt-0.5 ${
+                  (activeResult.pl.ebitdaMarginPct ?? 0) < 0 ? "text-[#B42318]" : "text-[#0F4C3A]"
+                }`}
+              >
+                {formatPercent(activeResult.pl.ebitdaMarginPct, 2)}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-7 bg-white rounded-xl border border-[#DDE5E1] p-5 shadow-card space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[#0B2E24]">
+              Kontrol Rekonsiliasi Otomatis (Blueprint Bab 7)
+            </h2>
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                activeResult.hasBlockers
+                  ? "bg-[#FEF3F2] text-[#B42318]"
+                  : "bg-[#E6F5EF] text-[#0F6B4D]"
+              }`}
+            >
+              {activeResult.hasBlockers
+                ? `${activeResult.reconciliationIssues.filter((i) => i.severity === "BLOCKER").length} Blocker`
+                : "0 Blocker • Siap Finalisasi"}
+            </span>
+          </div>
+
+          {activeResult.reconciliationIssues.length === 0 ? (
+            <div className="rounded-lg bg-[#EEF6F3] border border-[#C6DED4] px-3.5 py-3 text-xs text-[#0F4C3A] flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>Seluruh pemeriksaan rekonsiliasi (A=L+E, TB=0, COA Unik, EBITDA 1x, Kas TB↔CF, &amp; Pokok SHL) bersih tanpa catatan.</span>
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+              {activeResult.reconciliationIssues.map((iss, idx) => (
+                <div
+                  key={`${iss.code}-${idx}`}
+                  className={`rounded-lg border px-3 py-2 text-xs ${
+                    iss.severity === "BLOCKER"
+                      ? "bg-[#FEF3F2] border-[#FECDCA] text-[#912018]"
+                      : "bg-[#FEF7E6] border-[#F3D99B] text-[#7A5200]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 font-semibold">
+                    <span>{iss.title}</span>
+                    <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-white/70">
+                      {iss.severity}
+                    </span>
+                  </div>
+                  <div className="text-[11px] opacity-90 mt-0.5">{iss.recommendedAction}</div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

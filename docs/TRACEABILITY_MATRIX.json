@@ -1,0 +1,36 @@
+{
+  "document": "SIA-FP-BP-001 Traceability Matrix (T16)",
+  "version": "1.0.0",
+  "generated_at": "2026-12-27",
+  "decisions": [
+    { "id": "D01", "summary": "Standalone SIA Planning on Vercel + dedicated Supabase financepr-sig", "status": "IMPLEMENTED", "evidence": ["supabase/migrations/0001_initial_schema.sql", "supabase/migrations/0006_sia_versioning_and_artifacts.sql"] },
+    { "id": "D02", "summary": "Import MOVEMENT & YTD cumulative actuals; locked realized months; partial vs full coverage gate", "status": "IMPLEMENTED", "evidence": ["lib/engine/importParser.ts", "app/api/import/route.ts", "tests/blueprintCompliance.test.ts"] },
+    { "id": "D03", "summary": "Auto-SHL from cash deficit (minCash=0, ceil multiple Rp 500M, facility cap); NP strictly user input", "status": "IMPLEMENTED", "evidence": ["lib/engine/fundingEngine.ts", "lib/engine/calculationEngine.ts", "tests/blueprintCompliance.test.ts"] },
+    { "id": "D04", "summary": "ACT/360 half-open segment interest (planned day 1, actual dates, rate segments, leap Feb)", "status": "IMPLEMENTED", "evidence": ["lib/engine/fundingEngine.ts", "tests/blueprintCompliance.test.ts"] },
+    { "id": "D05", "summary": "Canonical EBITDA = Operating Profit + D&A once; weighted ASP; Volume driver; PPh/FX unit parity", "status": "IMPLEMENTED", "evidence": ["lib/engine/calculationEngine.ts", "tests/blueprintCompliance.test.ts"] },
+    { "id": "D06", "summary": "Per-month manual override (0 valid vs null auto), reset to auto, annual distribution (EVEN/PROPORTIONAL/EVENT_MONTHS)", "status": "IMPLEMENTED", "evidence": ["lib/engine/calculationEngine.ts", "components/providers/FinanceProvider.tsx", "tests/blueprintCompliance.test.ts"] },
+    { "id": "D07", "summary": "Immutable processed versions, multi-version RKAP fork/compare, atomic single Final pointer", "status": "IMPLEMENTED", "evidence": ["supabase/migrations/0006_sia_versioning_and_artifacts.sql", "app/api/versions/route.ts", "app/api/versions/[id]/finalize/route.ts", "app/versions/page.tsx"] },
+    { "id": "D08", "summary": "14-sheet self-contained live-formula Excel workbook (Office 2016), SHA-256 archive, zero externalLinks/macros", "status": "IMPLEMENTED", "evidence": ["lib/export/excelGenerator.ts", "lib/export/workbookValidator.ts", "app/api/versions/[id]/download/route.ts", "tests/blueprintCompliance.test.ts"] }
+  ],
+  "audit_remediations_ch7": [
+    { "section": "7.1", "code": "TB_DUPLICATE", "description": "6 duplicate GLs Rp 3.605.811.094,33 prevented via canonical COA Map + DUPLICATE_COA_DETECTED blocker", "test_id": "T09" },
+    { "section": "7.2", "code": "BS_REF_ERROR", "description": "36 #REF! eliminated via dynamic canonical TB SUMIFS + workbookValidator #REF! rejection", "test_id": "T09,T12" },
+    { "section": "7.3", "code": "OPENING_STALE", "description": "Single approved closing snapshot baseline; dynamic year labels; no stale external workbook reference", "test_id": "T09" },
+    { "section": "7.4", "code": "CASH_TB_CF_BRIDGE", "description": "Typed cash receipts (+) / outflows (-); explicit Cash TB vs CF bridge check without hidden plugs", "test_id": "T09" },
+    { "section": "7.4", "code": "LOAN_PRINCIPAL_GL_BRIDGE", "description": "GL 21421049 vs SHL facility schedule reconciliation warning & per-tranche tracking", "test_id": "T07,T09" },
+    { "section": "7.5", "code": "EBITDA_MARGIN_VOLUME_SCALE", "description": "EBITDA counted once; EBITDA Margin = EBITDA/Revenue (N/A if 0); Volume linked from driver; consistent Rp->Jt scale", "test_id": "T06,T09" }
+  ],
+  "acceptance_tests": [
+    { "id": "T01", "scope": "Actual import 37 rows, 36 GL, duplicate GL 63130011 split across 2 activities", "suite": "tests/blueprintCompliance.test.ts" },
+    { "id": "T02", "scope": "MOVEMENT vs YTD equivalence including negative reversals & zero", "suite": "tests/blueprintCompliance.test.ts" },
+    { "id": "T03", "scope": "Macro/malformed XLSX rejection, formula injection sanitization, SHA-256 digest", "suite": "tests/blueprintCompliance.test.ts" },
+    { "id": "T04", "scope": "Residual budget over-budget clamping, cutoff 12 zero-div safe, explicit 0 override & annual distribution", "suite": "tests/blueprintCompliance.test.ts" },
+    { "id": "T05", "scope": "Balanced 3-statement synthetic flow & A = L + E = 0", "suite": "tests/calculationEngine.test.ts" },
+    { "id": "T06", "scope": "Legacy Prognosa 2026 & RKAP 2027 golden parity + EBITDA/Margin/ASP", "suite": "tests/calculationEngine.test.ts + tests/blueprintCompliance.test.ts" },
+    { "id": "T07", "scope": "Auto-SHL 12/12 months RKAP 2027 (32bn total), facility cap shortfall, ACT/360 mid-month draw/repay/rate/leap Feb", "suite": "tests/blueprintCompliance.test.ts" },
+    { "id": "T08", "scope": "Capex 25bn, dep 250m, Jamrek 12% = 825.042m, Amortization 45.786m/mo, nonzero PPh/FX scale", "suite": "tests/calculationEngine.test.ts + tests/blueprintCompliance.test.ts" },
+    { "id": "T09", "scope": "Ch.7 regressions (duplicate COA blocker, partial coverage blocker, cash & loan bridge warnings)", "suite": "tests/blueprintCompliance.test.ts" },
+    { "id": "T12", "scope": "Live 14-sheet Excel generation, native formula count > 300, zero #REF!/externalLinks/macros, deterministic SHA-256", "suite": "tests/blueprintCompliance.test.ts" },
+    { "id": "T13", "scope": "Server RBAC schemas, privilege escalation blocked, private RLS policies verified via Supabase advisor", "suite": "tests/authSchemas.test.ts" }
+  ]
+}

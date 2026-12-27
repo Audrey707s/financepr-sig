@@ -22,7 +22,7 @@ export async function POST(request: NextRequest) {
     const parsed = statusActionSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
-        { error: "Permintaan tidak valid.", details: parsed.error.flatten() },
+        { error: "Permintaan tidak valid.", code: "INVALID_PAYLOAD", details: parsed.error.flatten() },
         { status: 400 }
       );
     }
@@ -39,31 +39,18 @@ export async function POST(request: NextRequest) {
           data: { user },
         } = await supabase.auth.getUser();
         if (!user) {
-          return NextResponse.json({ error: "Sesi tidak terautentikasi." }, { status: 401 });
+          return NextResponse.json({ error: "Sesi tidak terautentikasi.", code: "UNAUTHORIZED" }, { status: 401 });
         }
         const { data: profile, error: profileError } = await supabase
           .from("profiles")
           .select("id, name, role, is_active")
           .eq("id", user.id)
           .maybeSingle();
-        if (profileError) {
-          console.error("Finalize profile lookup error:", profileError);
+        if (profileError || !profile || !profile.is_active || !profile.role) {
           return NextResponse.json(
-            { error: `Gagal membaca profil akun: ${profileError.message}` },
+            { error: "Akun Anda belum memiliki role aktif.", code: "FORBIDDEN" },
             { status: 403 }
           );
-        }
-        if (!profile) {
-          return NextResponse.json(
-            {
-              error:
-                "Profil akun belum terdaftar di tabel public.profiles. Sisipkan profil user Anda ke public.profiles terlebih dahulu.",
-            },
-            { status: 403 }
-          );
-        }
-        if (!profile.is_active) {
-          return NextResponse.json({ error: "Akun Anda berstatus nonaktif." }, { status: 403 });
         }
         effectiveRole = profile.role as UserRole;
         effectiveActorId = profile.id;
@@ -74,25 +61,21 @@ export async function POST(request: NextRequest) {
     if (action === "FINALIZE") {
       if (effectiveRole !== "ACCOUNTING" && effectiveRole !== "ADMIN") {
         return NextResponse.json(
-          { error: "Akses ditolak: Hanya Accounting atau Admin yang dapat memfinalkan skenario." },
+          { error: "Akses ditolak: Hanya Accounting atau Admin yang dapat memfinalkan skenario.", code: "FORBIDDEN" },
           { status: 403 }
         );
       }
 
       if (engineInput) {
         const result = runCalculationEngine(engineInput as CalculationEngineInput);
-        if (!result.isBalanced) {
+        const blockers = result.reconciliationIssues.filter((i) => i.severity === "BLOCKER");
+        if (blockers.length > 0) {
+          const primary = blockers[0];
           return NextResponse.json(
             {
-              error: `Finalisasi ditolak: Selisih Neraca tidak nol (${result.balanceDiffMillions.toFixed(2)} jt). Perbaiki input terlebih dahulu.`,
-            },
-            { status: 422 }
-          );
-        }
-        if (result.unmappedAccounts.length > 0) {
-          return NextResponse.json(
-            {
-              error: `Finalisasi ditolak: Masih terdapat ${result.unmappedAccounts.length} akun GL yang belum di-mapping.`,
+              error: `Finalisasi ditolak (${primary.code}): ${primary.title}. ${primary.recommendedAction}`,
+              code: primary.code,
+              blockers,
             },
             { status: 422 }
           );
@@ -113,7 +96,7 @@ export async function POST(request: NextRequest) {
             .eq("status", "DRAFT");
 
           if (updErr) {
-            return NextResponse.json({ error: updErr.message }, { status: 400 });
+            return NextResponse.json({ error: updErr.message, code: "DB_ERROR" }, { status: 400 });
           }
 
           await supabase.from("audit_logs").insert({
@@ -133,14 +116,14 @@ export async function POST(request: NextRequest) {
     // UNLOCK action: ONLY ADMIN, mandatory reason
     if (effectiveRole !== "ADMIN") {
       return NextResponse.json(
-        { error: "Akses ditolak: Hanya Admin yang dapat membuka kunci skenario Final." },
+        { error: "Akses ditolak: Hanya Admin yang dapat membuka kunci skenario Final.", code: "FORBIDDEN" },
         { status: 403 }
       );
     }
 
     if (!reason || reason.trim().length < 5) {
       return NextResponse.json(
-        { error: "Alasan pembukaan kunci wajib diisi (minimal 5 karakter)." },
+        { error: "Alasan pembukaan kunci wajib diisi (minimal 5 karakter).", code: "REASON_REQUIRED" },
         { status: 422 }
       );
     }
@@ -155,7 +138,7 @@ export async function POST(request: NextRequest) {
           .eq("status", "FINAL");
 
         if (updErr) {
-          return NextResponse.json({ error: updErr.message }, { status: 400 });
+          return NextResponse.json({ error: updErr.message, code: "DB_ERROR" }, { status: 400 });
         }
 
         await supabase.from("audit_logs").insert({
@@ -176,6 +159,6 @@ export async function POST(request: NextRequest) {
     });
   } catch (err) {
     console.error("Finalize/unlock error:", err);
-    return NextResponse.json({ error: "Terjadi kesalahan server." }, { status: 500 });
+    return NextResponse.json({ error: "Terjadi kesalahan server.", code: "SERVER_ERROR" }, { status: 500 });
   }
 }

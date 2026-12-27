@@ -11,6 +11,7 @@ import {
   BookOpen,
   BarChart3,
   Download,
+  History,
   ShieldCheck,
   Lock,
   CheckCircle2,
@@ -29,6 +30,7 @@ const NAV_ITEMS = [
   { href: "/assumptions", label: "Asumsi", icon: SlidersHorizontal, adminOnly: false },
   { href: "/ledger", label: "TB & Detil LR", icon: BookOpen, adminOnly: false },
   { href: "/reports", label: "Laporan", icon: BarChart3, adminOnly: false },
+  { href: "/versions", label: "Versi & Arsip", icon: History, adminOnly: false },
   { href: "/export", label: "Export", icon: Download, adminOnly: false },
   { href: "/admin", label: "Administrasi", icon: ShieldCheck, adminOnly: true },
 ];
@@ -46,6 +48,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     activeScenario,
     setActiveScenarioId,
     activeResult,
+    displayUnit,
+    setDisplayUnit,
     toggleWithShl,
     canEditActiveScenario,
     isAdmin,
@@ -233,6 +237,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-3">
+            {/* Global Display Unit Switcher (Rp / Ribu / Juta — Blueprint §8) */}
+            <div className="hidden md:inline-flex items-center rounded-lg bg-[#F5F8F6] border border-[#DDE5E1] p-0.5 text-[11px]">
+              {(
+                [
+                  { id: "IDR", label: "Rp" },
+                  { id: "THOUSAND", label: "Ribu" },
+                  { id: "MILLION", label: "Juta" },
+                ] as const
+              ).map((u) => (
+                <button
+                  key={u.id}
+                  type="button"
+                  onClick={() => setDisplayUnit(u.id)}
+                  className={`px-2 py-1 rounded-md font-semibold transition-colors ${
+                    displayUnit === u.id
+                      ? "bg-[#0F4C3A] text-white"
+                      : "text-[#476056] hover:text-[#0F4C3A]"
+                  }`}
+                >
+                  {u.label}
+                </button>
+              ))}
+            </div>
+
             {/* Balance Sheet Validation Pill */}
             <Link
               href="/reports"
