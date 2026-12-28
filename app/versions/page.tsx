@@ -116,7 +116,7 @@ export default function VersionsPage() {
             Riwayat Versi, Arsip Excel & Komparasi Skenario
           </h1>
           <p className="text-sm text-[#476056] mt-0.5">
-            Setiap versi yang diproses bersifat <strong>immutable</strong> lengkap dengan arsip workbook Excel 14-sheet formula hidup (SHA-256), fork multi-skenario RKAP, dan penetapan Final atomik (D07 & D08).
+            Setiap versi yang diproses bersifat <strong>immutable</strong> lengkap dengan arsip workbook Excel 14-sheet formula hidup (SHA-256), fork multi-skenario RKAP, dan penetapan Final atomik.
           </p>
         </div>
         <button

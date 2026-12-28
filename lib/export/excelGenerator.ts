@@ -186,9 +186,9 @@ export async function generateFinanceWorkbookBuffer(
     const paramRows: Array<[string, string, number, string, string]> = [
       ["VOL_TON", "Volume Penjualan Tahunan", result.pl.volumeTon, "Ton", "Driver volume operasional (RKAP 60.000 ton)"],
       ["CUTOFF_M", "Batas Bulan Realisasi Terkunci", scenario.type === "PROGNOSA" ? scenario.cutoff_month : 0, "Bulan", "0 untuk RKAP; 1-12 untuk Prognosa"],
-      ["MIN_CASH", "Minimum Kas Kebijakan (D03)", policy.minCashRupiah, "Rp", "Default Rp 0; memicu usulan SHL otomatis bila kas < min"],
-      ["SHL_INC", "Kelipatan Pencairan SHL (D03)", policy.drawIncrementRupiah, "Rp", "Pembulatan ke atas kelipatan Rp 500.000.000"],
-      ["DAY_BASIS", "Basis Hari Bunga ACT/360 (D04)", 360, "Hari", "Konvensi perhitungan bunga pinjaman"],
+      ["MIN_CASH", "Minimum Kas Kebijakan", policy.minCashRupiah, "Rp", "Default Rp 0; memicu usulan SHL otomatis bila kas < min"],
+      ["SHL_INC", "Kelipatan Pencairan SHL", policy.drawIncrementRupiah, "Rp", "Pembulatan ke atas kelipatan Rp 500.000.000"],
+      ["DAY_BASIS", "Basis Hari Bunga ACT/360", 360, "Hari", "Konvensi perhitungan bunga pinjaman"],
       ["BEG_CASH", "Saldo Kas Awal Tahun", Math.round((result.cf.beginningBalance[0] ?? 0) * 1_000_000), "Rp", "Saldo kas awal periode sesuai definisi CF"],
     ];
 
@@ -221,7 +221,7 @@ export async function generateFinanceWorkbookBuffer(
   // =========================================================================
   if (include("Mapping") || includeAll) {
     const ws = wb.addWorksheet("Mapping");
-    ws.addRow(["MASTER COA KANONIK (UNIK 8-DIGIT — ANTI DUPLIKASI §7.1)"]);
+    ws.addRow(["MASTER COA KANONIK (UNIK 8-DIGIT)"]);
     ws.getRow(1).font = { bold: true, size: 12, color: { argb: "FF0F4C3A" } };
     ws.addRow([]);
     const hdr = ws.addRow(["Kode GL", "Nama Akun", "Tipe Laporan", "Pos Laporan Keuangan", "Saldo Normal"]);
@@ -266,7 +266,7 @@ export async function generateFinanceWorkbookBuffer(
   const overrideRowByItemId = new Map<string, number>();
   {
     const ws = wb.addWorksheet("Override");
-    ws.addRow(["GRID OVERRIDE D06 (ACTUAL LOCKED > MANUAL OVERRIDE [0 VALID] > AUTO)"]);
+    ws.addRow(["GRID OVERRIDE (ACTUAL LOCKED > MANUAL OVERRIDE [0 VALID] > AUTO)"]);
     ws.getRow(1).font = { bold: true, size: 12, color: { argb: "FF0F4C3A" } };
     ws.addRow(["Petunjuk: Isi kolom Override (kuning) untuk mengganti proyeksi bulan terbuka. Kosongkan untuk kembali ke Auto; angka 0 valid sebagai override nol."]);
     const hdr = ws.addRow([
@@ -1035,7 +1035,7 @@ export async function generateFinanceWorkbookBuffer(
   // =========================================================================
   if (include("Bunga_Funding") || includeAll) {
     const ws = wb.addWorksheet("Bunga_Funding");
-    ws.addRow([`SKEDUL PENDANAAN AUTO-SHL (D03) & BUNGA ACT/360 PER FASILITAS (D04) — ${scenario.year}`]);
+    ws.addRow([`SKEDUL PENDANAAN AUTO-SHL & BUNGA ACT/360 PER FASILITAS — ${scenario.year}`]);
     ws.getRow(1).font = { bold: true, size: 12, color: { argb: "FF0F4C3A" } };
     ws.addRow([]);
 
@@ -1401,7 +1401,7 @@ export async function generateFinanceWorkbookBuffer(
       ],
       [
         "CHK_EBITDA_PARITY",
-        "Kesamaan EBITDA PL vs Detil LR (§7.5, Rp Juta)",
+        "Kesamaan EBITDA PL vs Detil LR (Rp Juta)",
         `PL!B${plEbitdaRow}-(Detil_LR!N${detilLrEbitdaRow}/1000000)`,
         0,
         `IF(ABS(C6)<0.001,"OK","PERIKSA")`,
@@ -1409,7 +1409,7 @@ export async function generateFinanceWorkbookBuffer(
       ],
       [
         "CHK_CASH_BRIDGE",
-        "Bridge Kas TB (Neraca) vs Kas Akhir CF (§7.4, Rp Juta)",
+        "Bridge Kas TB (Neraca) vs Kas Akhir CF (Rp Juta)",
         `Neraca!B${neracaKasRow}-CF!N${cfEndRow}`,
         Number(result.cf.cashTbCfGapMillions.toFixed(4)),
         `IF(ABS(C7)<0.01,"OK","BRIDGE PERLU REVIEW")`,

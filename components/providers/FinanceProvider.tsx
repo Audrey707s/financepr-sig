@@ -1074,7 +1074,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             : s
         )
       );
-      appendAudit("Ubah Kebijakan Auto-SHL (D03)", activeScenario.name, currentPolicy, nextPolicy);
+      appendAudit("Ubah Kebijakan Auto-SHL", activeScenario.name, currentPolicy, nextPolicy);
     },
     [canEditActiveScenario, activeScenario, appendAudit]
   );

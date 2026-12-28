@@ -63,7 +63,7 @@ export function evaluateReconciliation(
       expected: 0,
       observed: duplicateCoas.length,
       difference: duplicateCoas.length,
-      source: "Master COA / Trial Balance (§7.1)",
+      source: "Master COA / Trial Balance",
       recommendedAction:
         "Hapus definisi baris GL duplikat pada Master COA agar mutasi tidak terhitung ganda.",
     });
@@ -78,7 +78,7 @@ export function evaluateReconciliation(
       expected: neraca.totalAset,
       observed: neraca.totalLiabilitasDanEkuitas,
       difference: neraca.balanceDiffRupiah,
-      source: "Laporan Neraca (§5.3 / §7.2)",
+      source: "Laporan Neraca",
       recommendedAction:
         "Periksa pasangan jurnal Debet/Kredit dan saldo awal TB agar selisih Neraca menjadi Rp 0.",
     });
@@ -94,7 +94,7 @@ export function evaluateReconciliation(
       expected: 0,
       observed: tbTotalClosing,
       difference: tbTotalClosing,
-      source: "Trial Balance (§5.3 / §7.1)",
+      source: "Trial Balance",
       recommendedAction:
         "Periksa saldo awal dan setiap pasangan akun Debet/Kredit pada pos kertas kerja.",
     });
@@ -121,7 +121,7 @@ export function evaluateReconciliation(
       code: "PARTIAL_ACTUAL_COVERAGE",
       severity: "BLOCKER",
       title: "Cakupan data aktual masih parsial (hanya Laba Rugi; TB & CF cut-off belum lengkap)",
-      source: "Actual Coverage Gate (D02 / §4.1)",
+      source: "Validasi Kelengkapan Data Aktual",
       recommendedAction:
         "Lengkapi upload TB closing dan Cash Flow aktual sesuai cut-off sebelum memfinalkan versi lengkap.",
     });
@@ -138,7 +138,7 @@ export function evaluateReconciliation(
       code: "FUNDING_SHORTFALL",
       severity: "BLOCKER",
       title: `Defisit kas / batas limit fasilitas pendanaan terlewati pada bulan ke-${monthsText}`,
-      source: "Engine Pendanaan SHL/NP (D03 / §5.4)",
+      source: "Engine Pendanaan SHL/NP",
       recommendedAction:
         "Aktifkan Auto-SHL, sesuaikan limit fasilitas SHL, tambahkan drawdown NP/SHL manual, atau tinjau jadwal pengeluaran kas.",
     });
@@ -153,7 +153,7 @@ export function evaluateReconciliation(
       expected: cf.tbCashClosingMillions,
       observed: cf.yearEndCash,
       difference: cf.cashTbCfGapMillions,
-      source: "Rekonsiliasi Kas TB vs CF (§7.4)",
+      source: "Rekonsiliasi Kas TB vs CF",
       recommendedAction:
         "Verifikasi saldo kas awal (termasuk deposito 11135127/kas dibatasi) dan jadwal penerimaan/pembayaran tanpa membuat jurnal plug.",
     });
@@ -178,7 +178,7 @@ export function evaluateReconciliation(
         expected: scheduleShlSum,
         observed: glShlLiability,
         difference: gapRp,
-        source: "Rekonsiliasi Pokok SHL (§7.4)",
+        source: "Rekonsiliasi Pokok SHL",
         recommendedAction:
           "Rekonsiliasi opening principal per tranche (termasuk SHL VI / pihak berelasi) terhadap TB closing yang disetujui.",
       });

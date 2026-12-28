@@ -350,7 +350,7 @@ export default function RkapPage() {
           <div className="rounded-xl bg-[#FEF7E6] border border-[#F3D99B] px-4 py-3 text-xs text-[#7A5200] flex items-center gap-2.5">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              <strong>Perhatian Baseline:</strong> Skenario Prognosa 2026 masih berstatus <strong>Draft</strong>. Sesuai Blueprint 7.2, finalkan Prognosa 2026 terlebih dahulu agar baseline RKAP 2027 terkunci resmi. Setelah RKAP {activeScenario.year} difinalkan, angkanya otomatis dapat ditarik menjadi Anggaran Prognosa {activeScenario.year}.
+              <strong>Perhatian Baseline:</strong> Skenario Prognosa 2026 masih berstatus <strong>Draft</strong>. Finalkan Prognosa 2026 terlebih dahulu agar baseline RKAP 2027 terkunci resmi. Setelah RKAP {activeScenario.year} difinalkan, angkanya otomatis dapat ditarik menjadi Anggaran Prognosa {activeScenario.year}.
             </span>
           </div>
         )

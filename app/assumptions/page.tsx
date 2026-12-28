@@ -207,7 +207,7 @@ export default function AssumptionsPage() {
             <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
               <div>
                 <h2 className="text-sm font-bold text-[#0B2E24]">
-                  Kebijakan Pendanaan Auto-SHL (D03) &amp; Driver Volume (D05)
+                  Kebijakan Pendanaan Auto-SHL &amp; Driver Volume
                 </h2>
                 <p className="text-xs text-[#5E826E]">
                   Aktifkan Auto-SHL agar defisit kas bulanan otomatis mengusulkan pencairan SHL (kelipatan Rp 500 jt, min. kas Rp 0). NP selalu berdasarkan input manual.

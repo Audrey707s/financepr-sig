@@ -350,7 +350,7 @@ export default function DashboardPage() {
       {/* Operational KPIs (§7.5) & Blueprint Reconciliation Scorecard (§7) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-5 bg-white rounded-xl border border-[#DDE5E1] p-5 shadow-card space-y-3">
-          <h2 className="text-sm font-bold text-[#0B2E24]">Rasio Operasional &amp; Margin (§7.5)</h2>
+          <h2 className="text-sm font-bold text-[#0B2E24]">Rasio Operasional &amp; Margin</h2>
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div className="rounded-lg bg-[#F5F8F6] border border-[#E2EAE5] p-3">
               <div className="text-[#5E826E]">Volume Operasional</div>
@@ -388,7 +388,7 @@ export default function DashboardPage() {
         <div className="lg:col-span-7 bg-white rounded-xl border border-[#DDE5E1] p-5 shadow-card space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-bold text-[#0B2E24]">
-              Kontrol Rekonsiliasi Otomatis (Blueprint Bab 7)
+              Kontrol Rekonsiliasi Otomatis
             </h2>
             <span
               className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
