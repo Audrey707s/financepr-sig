@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { z } from "zod";
+import { finalizeScenarioActionSchema } from "@/lib/auth/engineSchemas";
 import { runCalculationEngine } from "@/lib/engine/calculationEngine";
 import {
   createServerSupabaseClient,
@@ -7,22 +7,17 @@ import {
 } from "@/lib/supabase/server";
 import type { CalculationEngineInput, UserRole } from "@/lib/types/finance";
 
-const statusActionSchema = z.object({
-  action: z.enum(["FINALIZE", "UNLOCK"]),
-  scenarioId: z.string(),
-  reason: z.string().optional(),
-  engineInput: z.any().optional(),
-  actorRole: z.enum(["SPECTATOR", "ACCOUNTING", "ADMIN"]).optional(),
-  actorName: z.string().optional(),
-});
-
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
-    const parsed = statusActionSchema.safeParse(body);
+    const parsed = finalizeScenarioActionSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
-        { error: "Permintaan tidak valid.", code: "INVALID_PAYLOAD", details: parsed.error.flatten() },
+        {
+          error: "Permintaan tidak valid.",
+          code: "INVALID_PAYLOAD",
+          details: parsed.error.flatten(),
+        },
         { status: 400 }
       );
     }
@@ -61,25 +56,56 @@ export async function POST(request: NextRequest) {
     if (action === "FINALIZE") {
       if (effectiveRole !== "ACCOUNTING" && effectiveRole !== "ADMIN") {
         return NextResponse.json(
-          { error: "Akses ditolak: Hanya Accounting atau Admin yang dapat memfinalkan skenario.", code: "FORBIDDEN" },
+          {
+            error:
+              "Akses ditolak: Hanya Accounting atau Admin yang dapat memfinalkan skenario.",
+            code: "FORBIDDEN",
+          },
           { status: 403 }
         );
       }
 
-      if (engineInput) {
-        const result = runCalculationEngine(engineInput as CalculationEngineInput);
-        const blockers = result.reconciliationIssues.filter((i) => i.severity === "BLOCKER");
-        if (blockers.length > 0) {
-          const primary = blockers[0];
-          return NextResponse.json(
-            {
-              error: `Finalisasi ditolak (${primary.code}): ${primary.title}. ${primary.recommendedAction}`,
-              code: primary.code,
-              blockers,
-            },
-            { status: 422 }
-          );
+      // G20: NEVER allow optional bypass of reconciliation gate on FINALIZE!
+      let resolvedInput: CalculationEngineInput | null =
+        (engineInput as CalculationEngineInput | undefined) ?? null;
+
+      if (!resolvedInput && isServerSupabaseConfigured()) {
+        const supabase = await createServerSupabaseClient();
+        if (supabase && /^[0-9a-f-]{36}$/i.test(scenarioId)) {
+          const { data: dbRow } = await supabase
+            .from("fiscal_scenarios")
+            .select("draft_payload")
+            .eq("id", scenarioId)
+            .maybeSingle();
+          if (dbRow?.draft_payload) {
+            resolvedInput = dbRow.draft_payload as CalculationEngineInput;
+          }
         }
+      }
+
+      if (!resolvedInput) {
+        return NextResponse.json(
+          {
+            error:
+              "Finalisasi ditolak: data perhitungan skenario (engineInput) wajib tersedia untuk verifikasi kontrol rekonsiliasi.",
+            code: "ENGINE_INPUT_REQUIRED",
+          },
+          { status: 422 }
+        );
+      }
+
+      const result = runCalculationEngine(resolvedInput);
+      const blockers = result.reconciliationIssues.filter((i) => i.severity === "BLOCKER");
+      if (blockers.length > 0) {
+        const primary = blockers[0];
+        return NextResponse.json(
+          {
+            error: `Finalisasi ditolak (${primary.code}): ${primary.title}. ${primary.recommendedAction}`,
+            code: primary.code,
+            blockers,
+          },
+          { status: 422 }
+        );
       }
 
       if (isServerSupabaseConfigured()) {
@@ -110,20 +136,29 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      return NextResponse.json({ status: "FINAL", message: "Skenario berhasil difinalkan dan dikunci." });
+      return NextResponse.json({
+        status: "FINAL",
+        message: "Skenario berhasil difinalkan dan dikunci.",
+      });
     }
 
     // UNLOCK action: ONLY ADMIN, mandatory reason
     if (effectiveRole !== "ADMIN") {
       return NextResponse.json(
-        { error: "Akses ditolak: Hanya Admin yang dapat membuka kunci skenario Final.", code: "FORBIDDEN" },
+        {
+          error: "Akses ditolak: Hanya Admin yang dapat membuka kunci skenario Final.",
+          code: "FORBIDDEN",
+        },
         { status: 403 }
       );
     }
 
     if (!reason || reason.trim().length < 5) {
       return NextResponse.json(
-        { error: "Alasan pembukaan kunci wajib diisi (minimal 5 karakter).", code: "REASON_REQUIRED" },
+        {
+          error: "Alasan pembukaan kunci wajib diisi (minimal 5 karakter).",
+          code: "REASON_REQUIRED",
+        },
         { status: 422 }
       );
     }

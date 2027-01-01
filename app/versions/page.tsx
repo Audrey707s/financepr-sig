@@ -61,7 +61,11 @@ export default function VersionsPage() {
     setFeedback(null);
     const label =
       snapshotLabel.trim() ||
-      `${activeScenario.name} (${MONTH_FULL_NAMES[activeScenario.cutoff_month - 1]})`;
+      `${activeScenario.name} (${
+        activeScenario.cutoff_month <= 0
+          ? "Cut-off 0"
+          : MONTH_FULL_NAMES[activeScenario.cutoff_month - 1]
+      })`;
     const res = await publishImmutableVersion(label);
     setFeedback({ ok: res.ok, text: res.message });
     if (res.ok) setSnapshotLabel("");

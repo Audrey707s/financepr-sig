@@ -89,29 +89,36 @@ export function buildExportFileName(scenario: FiscalScenario, versionCode?: stri
     return `SIA_${clean}.xlsx`;
   }
   if (scenario.type === "PROGNOSA") {
-    const monthName = MONTH_FULL_NAMES[Math.max(0, Math.min(11, scenario.cutoff_month - 1))];
+    const monthName =
+      scenario.cutoff_month <= 0
+        ? "CutOff0"
+        : MONTH_FULL_NAMES[Math.max(0, Math.min(11, scenario.cutoff_month - 1))];
     return `SIA_Prognosa_${scenario.year}_CutOff_${monthName}.xlsx`;
   }
   return `SIA_RKAP_${scenario.year}.xlsx`;
 }
 
 /**
- * FR-17 / D08 Self-Contained Live-Formula Excel Workbook Emitter (Office 2016 Compatible).
+ * Self-Contained Live-Formula Excel Workbook Emitter (Microsoft Excel 2016+ Compatible).
  *
  * Guarantees:
  * - ZERO externalLinks, ZERO VBA macros, ZERO #REF!
  * - Auto-recalculation enabled on open (`calcProperties.fullCalcOnLoad = true`)
- * - All derived cells carry native Excel 2016 formulas (`SUM`, `SUMIFS`, `IF`, `MAX`, `CEILING`, `ISNUMBER`)
- *   paired with cached engine results for immediate display & offline recalculation parity.
- * - All user-controlled text fields are formula-injection sanitized.
+ * - Deterministic metadata timestamps derived from scenario state
+ * - True end-to-end live Excel 2016 formula DAG:
+ *   Input_Asumsi / Capex_DA_Jamrek / Bunga_Funding -> Override -> Prog/RKAP -> Detil_LR / PL / CF / TB (SUMIFS) -> Neraca -> Kontrol
  */
 export async function generateFinanceWorkbookBuffer(
   options: ExportWorkbookOptions
 ): Promise<Buffer> {
   const { scenario, result, sheets, engineInput, versionCode, inputHash } = options;
   const wb = new ExcelJS.Workbook();
+  const deterministicDate = scenario.updated_at
+    ? new Date(scenario.updated_at)
+    : new Date(`${scenario.year}-01-01T00:00:00.000Z`);
   wb.creator = "FinancePR — SIA Financial Planning";
-  wb.created = new Date();
+  wb.created = deterministicDate;
+  wb.modified = deterministicDate;
   wb.calcProperties = { fullCalcOnLoad: true };
 
   const upperSheets = sheets.map((s) => s.toUpperCase());
@@ -144,7 +151,7 @@ export async function generateFinanceWorkbookBuffer(
       ["Kode Versi", versionCode ?? `${scenario.type}-${scenario.year}-CutOff${scenario.cutoff_month}`],
       ["Nama Skenario", safeLabel(scenario.name)],
       ["Tipe / Tahun", `${scenario.type} / ${scenario.year}`],
-      ["Bulan Cut-off Realisasi", `${scenario.cutoff_month} (${MONTH_FULL_NAMES[scenario.cutoff_month - 1]})`],
+      ["Bulan Cut-off Realisasi", scenario.cutoff_month <= 0 ? "0 (Belum Ada Realisasi Aktual)" : `${scenario.cutoff_month} (${MONTH_FULL_NAMES[scenario.cutoff_month - 1]})`],
       ["Skenario Pendanaan", scenario.with_shl ? "Dengan SHL" : "Tanpa SHL"],
       ["Status Skenario", scenario.status],
       ["Cakupan Data Aktual", result.dataCoverage === "FULL" ? "LENGKAP (LR + TB + CF)" : "PARSIAL (LR SAJA)"],
@@ -153,7 +160,7 @@ export async function generateFinanceWorkbookBuffer(
       ["Auto-SHL Policy", policy.autoProposeShl ? `Aktif (Min Kas Rp ${policy.minCashRupiah}, Kelipatan Rp ${policy.drawIncrementRupiah})` : "Jadwal Manual/Fixed"],
       ["Kompatibilitas Excel", "Microsoft Excel 2016+ (Formula Native, 0 External Links, 0 Macro)"],
       ["Satuan Basis Kalkulasi", "Rupiah Penuh pada Kertas Kerja/Override/TB; Jutaan Rupiah (/1.000.000) pada PL/CF/Neraca"],
-      ["Waktu Pembuatan (WIB)", new Intl.DateTimeFormat("id-ID", { dateStyle: "long", timeStyle: "medium", timeZone: "Asia/Jakarta" }).format(new Date())],
+      ["Waktu Pembuatan (WIB)", new Intl.DateTimeFormat("id-ID", { dateStyle: "long", timeStyle: "medium", timeZone: "Asia/Jakarta" }).format(deterministicDate)],
     ];
     for (const [k, v] of metaRows) {
       const r = ws.addRow([k, v]);
@@ -168,12 +175,18 @@ export async function generateFinanceWorkbookBuffer(
   // =========================================================================
   // Row anchors in Input_Asumsi:
   //   C4 = Volume Penjualan (Ton)
-  //   C5 = Cut-off Month (1..12; 0 for RKAP)
+  //   C5 = Cut-off Month (0..12; 0 for RKAP or Prognosa without actuals)
   //   C6 = Minimum Kas Kebijakan (Rp)
   //   C7 = Kelipatan Drawdown SHL (Rp)
   //   C8 = Basis Hari Bunga (360)
   //   C9 = Kas Awal Tahun (Rp)
-  //   Row 12: Calendar days per month in cols C..N (Jan..Des)
+  //   C10 = Limit Fasilitas SHL Baru (Rp, 0 = Tanpa Batas)
+  //   Row 13: Calendar days per month in cols C..N (Jan..Des)
+  const newShlFacility = (engineInput?.loanFacilities ?? []).find(
+    (f) => f.facility_type === "SHL" && !f.is_existing
+  );
+  const shlLimitRupiah = newShlFacility?.limit_amount ?? 0;
+  let inputDaysRow = 13;
   const inputAsumsiSheet = wb.addWorksheet("Input_Asumsi");
   {
     const ws = inputAsumsiSheet;
@@ -185,11 +198,12 @@ export async function generateFinanceWorkbookBuffer(
 
     const paramRows: Array<[string, string, number, string, string]> = [
       ["VOL_TON", "Volume Penjualan Tahunan", result.pl.volumeTon, "Ton", "Driver volume operasional (RKAP 60.000 ton)"],
-      ["CUTOFF_M", "Batas Bulan Realisasi Terkunci", scenario.type === "PROGNOSA" ? scenario.cutoff_month : 0, "Bulan", "0 untuk RKAP; 1-12 untuk Prognosa"],
+      ["CUTOFF_M", "Batas Bulan Realisasi Terkunci", scenario.type === "PROGNOSA" ? Math.max(0, Math.min(12, scenario.cutoff_month)) : 0, "Bulan", "0 untuk RKAP atau Prognosa tanpa aktual; 1-12 untuk cut-off aktual"],
       ["MIN_CASH", "Minimum Kas Kebijakan", policy.minCashRupiah, "Rp", "Default Rp 0; memicu usulan SHL otomatis bila kas < min"],
       ["SHL_INC", "Kelipatan Pencairan SHL", policy.drawIncrementRupiah, "Rp", "Pembulatan ke atas kelipatan Rp 500.000.000"],
       ["DAY_BASIS", "Basis Hari Bunga ACT/360", 360, "Hari", "Konvensi perhitungan bunga pinjaman"],
       ["BEG_CASH", "Saldo Kas Awal Tahun", Math.round((result.cf.beginningBalance[0] ?? 0) * 1_000_000), "Rp", "Saldo kas awal periode sesuai definisi CF"],
+      ["SHL_LIMIT", "Limit Fasilitas SHL Baru", Math.round(shlLimitRupiah), "Rp", "0 = tanpa batas; jika > 0 membatasi penarikan SHL baru"],
     ];
 
     for (const p of paramRows) {
@@ -203,6 +217,7 @@ export async function generateFinanceWorkbookBuffer(
     styleHeaderRow(calHdr);
     const daysValues = Array.from({ length: 12 }, (_, idx) => getDaysInMonth(scenario.year, idx + 1));
     const daysRow = ws.addRow(["DAYS", "ACT/360 Calendar Days", ...daysValues]);
+    inputDaysRow = daysRow.number;
     daysRow.getCell(1).font = { bold: true };
     for (let c = 3; c <= 14; c++) {
       daysRow.getCell(c).numFmt = "0";
@@ -263,10 +278,22 @@ export async function generateFinanceWorkbookBuffer(
   //   Cols AC..AN (29..40): Effective Jan..Des = IF(m<=Input_Asumsi!$C$5, Auto, IF(ISNUMBER(Override), Override, Auto))
   //   Col AO (41): Total Effective = SUM(AC{r}:AN{r})
   // =========================================================================
+  // Precompute grid row numbers so Override Auto formulas can reference Prog/RKAP Anggaran ($G$r) without circularity
+  const gridRowByItemId = new Map<string, number>();
+  allItems.forEach((item, idx) => {
+    gridRowByItemId.set(item.id, 5 + idx);
+  });
+
   const overrideRowByItemId = new Map<string, number>();
+  const interestOverrideRows: number[] = [];
+  const assetModulesCount = (engineInput?.assetModules ?? []).length;
+  const assetEndRow = 3 + assetModulesCount;
+  const effectiveCutoff =
+    scenario.type === "PROGNOSA" ? Math.max(0, Math.min(12, scenario.cutoff_month)) : 0;
+
   {
     const ws = wb.addWorksheet("Override");
-    ws.addRow(["GRID OVERRIDE (ACTUAL LOCKED > MANUAL OVERRIDE [0 VALID] > AUTO)"]);
+    ws.addRow(["GRID OVERRIDE (ACTUAL LOCKED > MANUAL OVERRIDE [0 VALID] > AUTO FORMULA)"]);
     ws.getRow(1).font = { bold: true, size: 12, color: { argb: "FF0F4C3A" } };
     ws.addRow(["Petunjuk: Isi kolom Override (kuning) untuk mengganti proyeksi bulan terbuka. Kosongkan untuk kembali ke Auto; angka 0 valid sebagai override nol."]);
     const hdr = ws.addRow([
@@ -284,6 +311,11 @@ export async function generateFinanceWorkbookBuffer(
     plItems.forEach((item, idx) => {
       const rNum = 4 + idx;
       overrideRowByItemId.set(item.id, rNum);
+      const gridRow = gridRowByItemId.get(item.id);
+      if (item.projection_method === "MODULE" && item.module_ref === "INTEREST_SHL") {
+        interestOverrideRows.push(rNum);
+      }
+
       const autoArr = item.auto_monthly ?? item.monthly;
       const ovArr = item.manual_overrides ?? new Array(12).fill(null);
 
@@ -302,7 +334,53 @@ export async function generateFinanceWorkbookBuffer(
         const ovVal = ovArr[m];
         const effVal = Number((item.monthly[m] ?? 0).toFixed(2));
 
-        row.getCell(autoCol).value = autoVal;
+        // G22: Live Auto Excel 2016 formulas for unlocked forecast months
+        let autoFormula: string | null = null;
+        if (m >= effectiveCutoff) {
+          if (
+            scenario.type === "PROGNOSA" &&
+            item.projection_method === "ACTUAL_PLUS_SPLIT" &&
+            effectiveCutoff < 12 &&
+            gridRow !== undefined
+          ) {
+            const actualSumExpr =
+              effectiveCutoff > 0
+                ? `SUM($E${rNum}:${colLetter(4 + effectiveCutoff)}${rNum})`
+                : "0";
+            autoFormula = `ROUND(MAX(0,'${gridSheetName}'!$G${gridRow}-${actualSumExpr})/(12-Input_Asumsi!$C$5),${item.rounding_digits ?? -4})`;
+          } else if (
+            scenario.type === "PROGNOSA" &&
+            item.projection_method === "FOLLOW_LAST_MONTH" &&
+            m > 0
+          ) {
+            autoFormula = `${colLetter(autoCol - 1)}${rNum}`;
+          } else if (
+            scenario.type === "PROGNOSA" &&
+            item.projection_method === "FACTOR_MULTIPLIER" &&
+            effectiveCutoff > 0
+          ) {
+            autoFormula = `ROUND(${colLetter(4 + effectiveCutoff)}${rNum}*${item.projection_factor || 1},0)`;
+          } else if (
+            item.projection_method === "MODULE" &&
+            item.module_ref === "AMORTISASI" &&
+            assetModulesCount > 0 &&
+            (include("Capex_DA_Jamrek") || includeAll)
+          ) {
+            autoFormula = `SUMIF(Capex_DA_Jamrek!$A$4:$A$${assetEndRow},"AMORTISASI_SERTIFIKAT",Capex_DA_Jamrek!$G$4:$G$${assetEndRow})+SUMIF(Capex_DA_Jamrek!$A$4:$A$${assetEndRow},"PENYUSUTAN_IUP",Capex_DA_Jamrek!$G$4:$G$${assetEndRow})`;
+          } else if (
+            item.projection_method === "MODULE" &&
+            item.module_ref === "QUARRY_DEP" &&
+            m >= 6 &&
+            assetModulesCount > 0 &&
+            (include("Capex_DA_Jamrek") || includeAll)
+          ) {
+            autoFormula = `SUMIF(Capex_DA_Jamrek!$A$4:$A$${assetEndRow},"QUARRY_INFRA",Capex_DA_Jamrek!$G$4:$G$${assetEndRow})`;
+          }
+        }
+
+        row.getCell(autoCol).value = autoFormula
+          ? { formula: autoFormula, result: autoVal }
+          : autoVal;
         row.getCell(autoCol).numFmt = NUM_FMT_RUPIAH;
 
         if (ovVal !== null && ovVal !== undefined && Number.isFinite(ovVal)) {
@@ -359,7 +437,7 @@ export async function generateFinanceWorkbookBuffer(
     const ws = wb.addWorksheet(gridSheetName);
     ws.addRow([`KERTAS KERJA ${scenario.type} ${scenario.year} — SATUAN RUPIAH PENUH (FORMULA HIDUP)`]);
     ws.getRow(1).font = { bold: true, size: 12, color: { argb: "FF0F4C3A" } };
-    ws.addRow([`Cut-off: ${MONTH_FULL_NAMES[scenario.cutoff_month - 1]} | Status: ${scenario.status} | Skenario: ${scenario.with_shl ? "Dengan SHL" : "Tanpa SHL"}`]);
+    ws.addRow([`Cut-off: ${scenario.cutoff_month <= 0 ? "Cut-off 0 (Belum Ada Realisasi)" : MONTH_FULL_NAMES[scenario.cutoff_month - 1]} | Status: ${scenario.status} | Skenario: ${scenario.with_shl ? "Dengan SHL" : "Tanpa SHL"}`]);
     ws.addRow([]);
 
     const headerRow = ws.addRow([
@@ -846,6 +924,9 @@ export async function generateFinanceWorkbookBuffer(
   // =========================================================================
   let cfOpRow = 0;
   let cfInvRow = 0;
+  let cfShlRow = 0;
+  let cfNpRow = 0;
+  let cfIntPayRow = 0;
   let cfFinRow = 0;
   let cfEndRow = 0;
   {
@@ -951,9 +1032,10 @@ export async function generateFinanceWorkbookBuffer(
     rCursor++;
     addSectionHeader("Cash Flow from Financing");
     const finStart = rCursor;
-    addCfCategoryRow("Drawdown (SHL)", "Drawdown (SHL)", 1, result.cf.financingLines[0]?.monthlyMillions ?? [], result.cf.financingLines[0]?.amountMillions ?? 0);
-    addCfCategoryRow("Drawdown (NP)", "Drawdown (NP)", 1, result.cf.financingLines[1]?.monthlyMillions ?? [], result.cf.financingLines[1]?.amountMillions ?? 0);
-    const finEnd = addCfCategoryRow("Interest and Fin. Charges", "Interest and Fin. Charges", -1, result.cf.financingLines[2]?.monthlyMillions ?? [], result.cf.financingLines[2]?.amountMillions ?? 0);
+    cfShlRow = addCfCategoryRow("Drawdown (SHL)", "Drawdown (SHL)", 1, result.cf.financingLines[0]?.monthlyMillions ?? [], result.cf.financingLines[0]?.amountMillions ?? 0);
+    cfNpRow = addCfCategoryRow("Drawdown (NP)", "Drawdown (NP)", 1, result.cf.financingLines[1]?.monthlyMillions ?? [], result.cf.financingLines[1]?.amountMillions ?? 0);
+    cfIntPayRow = addCfCategoryRow("Interest and Fin. Charges", "Interest and Fin. Charges", -1, result.cf.financingLines[2]?.monthlyMillions ?? [], result.cf.financingLines[2]?.amountMillions ?? 0);
+    const finEnd = cfIntPayRow;
 
     cfFinRow = rCursor++;
     {
@@ -1031,7 +1113,7 @@ export async function generateFinanceWorkbookBuffer(
   }
 
   // =========================================================================
-  // 11. SHEET: Bunga_Funding (D03 Auto-SHL Ceiling Formula + D04 ACT/360 Interest)
+  // 11. SHEET: Bunga_Funding (Live CF-Linked Auto-SHL Ceiling + Limit + Manual Override + ACT/360)
   // =========================================================================
   if (include("Bunga_Funding") || includeAll) {
     const ws = wb.addWorksheet("Bunga_Funding");
@@ -1039,22 +1121,38 @@ export async function generateFinanceWorkbookBuffer(
     ws.getRow(1).font = { bold: true, size: 12, color: { argb: "FF0F4C3A" } };
     ws.addRow([]);
 
-    // Part A: Auto-SHL Deficit Proposal (Office 2016 CEILING formula)
+    // Part A: Live Auto-SHL Deficit Proposal linked directly to CF sheet rows (G23)
     const aHdr = ws.addRow(["Simulasi Usulan SHL Otomatis (Rp Penuh)", ...MONTH_NAMES, "Total"]);
     styleHeaderRow(aHdr);
 
     const rowBeg = 4;
     const rowCfoCfi = 5;
     const rowCashBefore = 6;
-    const rowAutoShl = 7;
-    const rowEndSim = 8;
+    const rowRemCap = 7;
+    const rowAutoShl = 8;
+    const rowManualShl = 9;
+    const rowEffShl = 10;
+    const rowEndSim = 11;
 
     ws.getRow(rowBeg).getCell(1).value = "Kas Awal Bulan";
-    ws.getRow(rowCfoCfi).getCell(1).value = "CFO + CFI + Financing Lain (Non-SHL)";
+    ws.getRow(rowCfoCfi).getCell(1).value = "CFO + CFI + Financing Lain (Non-SHL, Live dari CF)";
     ws.getRow(rowCashBefore).getCell(1).value = "Kas Sebelum Pencairan SHL Baru";
+    ws.getRow(rowRemCap).getCell(1).value = "Sisa Limit Fasilitas SHL Baru (0 = Tanpa Batas)";
     ws.getRow(rowAutoShl).getCell(1).value = "Usulan Pencairan SHL Otomatis (Kelipatan Rp 500 Jt)";
-    ws.getRow(rowEndSim).getCell(1).value = "Kas Akhir Simulasi Auto-SHL";
+    ws.getRow(rowManualShl).getCell(1).value = "Override Manual Pencairan SHL (Kosong = Auto, 0 = Nol)";
+    ws.getRow(rowEffShl).getCell(1).value = "Pencairan SHL Efektif";
+    ws.getRow(rowEndSim).getCell(1).value = "Kas Akhir Simulasi Pendanaan";
 
+    const manualShlByMonth = new Map<number, number>();
+    if (newShlFacility) {
+      for (const dd of engineInput?.loanDrawdowns ?? []) {
+        if (dd.facility_id === newShlFacility.id && dd.is_manual_override) {
+          manualShlByMonth.set(dd.month, Math.max(0, dd.amount));
+        }
+      }
+    }
+
+    let cumEffDrawnCache = 0;
     for (let m = 0; m < 12; m++) {
       const col = colLetter(2 + m);
       const prevCol = colLetter(1 + m);
@@ -1062,26 +1160,59 @@ export async function generateFinanceWorkbookBuffer(
       const cashBeforeVal = (result.cf.cashBeforeNewShl[m] ?? 0) * 1_000_000;
       const nonShlNetVal = cashBeforeVal - begVal;
       const autoShlVal = (result.cf.autoProposedShl[m] ?? 0) * 1_000_000;
+      const effShlVal = (result.cf.effectiveShlDraw[m] ?? 0) * 1_000_000;
+      const remCapVal = shlLimitRupiah > 0 ? Math.max(0, shlLimitRupiah - cumEffDrawnCache) : 0;
 
       ws.getRow(rowBeg).getCell(2 + m).value =
         m === 0
           ? { formula: "Input_Asumsi!C9", result: Math.round(begVal) }
           : { formula: `${prevCol}${rowEndSim}`, result: Math.round(begVal) };
-      ws.getRow(rowCfoCfi).getCell(2 + m).value = Math.round(nonShlNetVal);
+      // G23: Live formula referencing CF sheet (no static cached non-SHL cash!)
+      ws.getRow(rowCfoCfi).getCell(2 + m).value = {
+        formula: `(CF!${col}${cfOpRow}+CF!${col}${cfInvRow}+CF!${col}${cfNpRow}+CF!${col}${cfIntPayRow})*1000000`,
+        result: Math.round(nonShlNetVal),
+      };
       ws.getRow(rowCashBefore).getCell(2 + m).value = {
         formula: `${col}${rowBeg}+${col}${rowCfoCfi}`,
         result: Math.round(cashBeforeVal),
       };
+      ws.getRow(rowRemCap).getCell(2 + m).value =
+        m === 0
+          ? { formula: "Input_Asumsi!$C$10", result: Math.round(remCapVal) }
+          : {
+              formula: `IF(Input_Asumsi!$C$10>0,MAX(0,Input_Asumsi!$C$10-SUM($B$${rowEffShl}:${prevCol}$${rowEffShl})),0)`,
+              result: Math.round(remCapVal),
+            };
       ws.getRow(rowAutoShl).getCell(2 + m).value = {
-        formula: `IF(${col}${rowCashBefore}<Input_Asumsi!$C$6,CEILING(Input_Asumsi!$C$6-${col}${rowCashBefore},Input_Asumsi!$C$7),0)`,
+        formula: `IF(${m + 1}<=Input_Asumsi!$C$5,0,IF(${col}${rowCashBefore}<Input_Asumsi!$C$6,IF(Input_Asumsi!$C$10>0,MIN(CEILING(Input_Asumsi!$C$6-${col}${rowCashBefore},Input_Asumsi!$C$7),FLOOR(${col}${rowRemCap},Input_Asumsi!$C$7)),CEILING(Input_Asumsi!$C$6-${col}${rowCashBefore},Input_Asumsi!$C$7)),0))`,
         result: Math.round(autoShlVal),
       };
+
+      const manualOverrideVal = manualShlByMonth.get(m + 1);
+      ws.getRow(rowManualShl).getCell(2 + m).value =
+        manualOverrideVal !== undefined ? Math.round(manualOverrideVal) : null;
+      ws.getRow(rowManualShl).getCell(2 + m).fill = INPUT_FILL;
+
+      ws.getRow(rowEffShl).getCell(2 + m).value = {
+        formula: `IF(ISNUMBER(${col}${rowManualShl}),${col}${rowManualShl},${col}${rowAutoShl})`,
+        result: Math.round(effShlVal),
+      };
       ws.getRow(rowEndSim).getCell(2 + m).value = {
-        formula: `${col}${rowCashBefore}+${col}${rowAutoShl}`,
-        result: Math.round(cashBeforeVal + autoShlVal),
+        formula: `${col}${rowCashBefore}+${col}${rowEffShl}`,
+        result: Math.round(cashBeforeVal + effShlVal),
       };
 
-      for (const rr of [rowBeg, rowCfoCfi, rowCashBefore, rowAutoShl, rowEndSim]) {
+      cumEffDrawnCache += effShlVal;
+      for (const rr of [
+        rowBeg,
+        rowCfoCfi,
+        rowCashBefore,
+        rowRemCap,
+        rowAutoShl,
+        rowManualShl,
+        rowEffShl,
+        rowEndSim,
+      ]) {
         ws.getRow(rr).getCell(2 + m).numFmt = NUM_FMT_RUPIAH;
       }
     }
@@ -1091,13 +1222,17 @@ export async function generateFinanceWorkbookBuffer(
       result: Math.round(result.cf.autoProposedShl.reduce((s, v) => s + v * 1_000_000, 0)),
     };
     ws.getRow(rowAutoShl).getCell(14).numFmt = NUM_FMT_RUPIAH;
+    ws.getRow(rowEffShl).getCell(14).value = {
+      formula: `SUM(B${rowEffShl}:M${rowEffShl})`,
+      result: Math.round(result.cf.effectiveShlDraw.reduce((s, v) => s + v * 1_000_000, 0)),
+    };
+    ws.getRow(rowEffShl).getCell(14).numFmt = NUM_FMT_RUPIAH;
     ws.getRow(rowAutoShl).eachCell((c) => { c.fill = SUBHEADER_FILL; c.font = { bold: true }; });
+    ws.getRow(rowEffShl).eachCell((c) => { c.fill = SUBHEADER_FILL; c.font = { bold: true }; });
     ws.getRow(rowEndSim).eachCell((c) => { c.fill = TOTAL_FILL; c.font = { bold: true }; });
 
     // Part B: Per-Facility ACT/360 Interest Schedule
-    let rCur = 11;
-    const bHdr = ws.addRow([]);
-    void bHdr;
+    let rCur = 14;
     const fHdr = ws.getRow(rCur++);
     fHdr.values = [
       "Fasilitas Pinjaman",
@@ -1113,6 +1248,7 @@ export async function generateFinanceWorkbookBuffer(
     for (const fac of result.interest.facilities) {
       const balRowNum = rCur++;
       const intRowNum = rCur++;
+      const isNewShl = Boolean(newShlFacility && fac.facility_id === newShlFacility.id);
 
       const bRow = ws.getRow(balRowNum);
       bRow.getCell(1).value = `${safeLabel(fac.facility_name)} — Saldo Pokok`;
@@ -1121,7 +1257,16 @@ export async function generateFinanceWorkbookBuffer(
       bRow.getCell(3).numFmt = NUM_FMT_PCT;
       bRow.getCell(3).fill = INPUT_FILL;
       for (let m = 0; m < 12; m++) {
-        bRow.getCell(4 + m).value = Math.round(fac.monthlyBalanceRupiah[m] ?? 0);
+        const cachedBal = Math.round(fac.monthlyBalanceRupiah[m] ?? 0);
+        if (isNewShl) {
+          // G23: Link new SHL cumulative balance live to Part A effective SHL draws (or CF Drawdown SHL)
+          const cfCol = colLetter(2 + m);
+          bRow.getCell(4 + m).value = policy.autoProposeShl
+            ? { formula: `SUM($B$${rowEffShl}:${cfCol}$${rowEffShl})`, result: cachedBal }
+            : { formula: `SUM(CF!$B$${cfShlRow}:CF!${cfCol}$${cfShlRow})*1000000`, result: cachedBal };
+        } else {
+          bRow.getCell(4 + m).value = cachedBal;
+        }
         bRow.getCell(4 + m).numFmt = NUM_FMT_RUPIAH;
       }
       bRow.commit();
@@ -1133,9 +1278,9 @@ export async function generateFinanceWorkbookBuffer(
       iRow.getCell(3).numFmt = NUM_FMT_PCT;
       for (let m = 0; m < 12; m++) {
         const balCol = colLetter(4 + m);
-        const daysCol = colLetter(3 + m); // Input_Asumsi!C12:N12
+        const daysCol = colLetter(3 + m);
         iRow.getCell(4 + m).value = {
-          formula: `(${balCol}${balRowNum}*$C${intRowNum}*Input_Asumsi!${daysCol}$12)/Input_Asumsi!$C$8`,
+          formula: `(${balCol}${balRowNum}*$C${intRowNum}*Input_Asumsi!${daysCol}$${inputDaysRow})/Input_Asumsi!$C$8`,
           result: Number((fac.monthlyInterestRupiah[m] ?? 0).toFixed(2)),
         };
         iRow.getCell(4 + m).numFmt = NUM_FMT_RUPIAH;
@@ -1149,7 +1294,8 @@ export async function generateFinanceWorkbookBuffer(
       iRow.commit();
     }
 
-    const totIntRow = ws.getRow(rCur);
+    const totIntRowNum = rCur;
+    const totIntRow = ws.getRow(totIntRowNum);
     totIntRow.getCell(1).value = "TOTAL BEBAN BUNGA SELURUH FASILITAS (Rp)";
     for (let m = 0; m < 12; m++) {
       const col = colLetter(4 + m);
@@ -1160,14 +1306,34 @@ export async function generateFinanceWorkbookBuffer(
       totIntRow.getCell(4 + m).numFmt = NUM_FMT_RUPIAH;
     }
     totIntRow.getCell(16).value = {
-      formula: `SUM(D${rCur}:O${rCur})`,
+      formula: `SUM(D${totIntRowNum}:O${totIntRowNum})`,
       result: Number(result.interest.totalInterestRupiah.toFixed(2)),
     };
     totIntRow.getCell(16).numFmt = NUM_FMT_RUPIAH;
     totIntRow.eachCell((c) => { c.fill = TOTAL_FILL; c.font = { bold: true }; });
     totIntRow.commit();
 
-    ws.getColumn(1).width = 42;
+    // Backfill Override INTEREST_SHL Auto cells to reference Bunga_Funding total interest live (G22)
+    const overrideWs = wb.getWorksheet("Override");
+    if (overrideWs && interestOverrideRows.length > 0) {
+      for (const ovRowNum of interestOverrideRows) {
+        const ovRow = overrideWs.getRow(ovRowNum);
+        for (let m = effectiveCutoff; m < 12; m++) {
+          const bfCol = colLetter(4 + m);
+          const autoCell = ovRow.getCell(5 + m);
+          const cachedVal =
+            typeof autoCell.value === "number"
+              ? autoCell.value
+              : Number((result.interest.monthlyTotalRupiah[m] ?? 0).toFixed(2));
+          autoCell.value = {
+            formula: `Bunga_Funding!${bfCol}$${totIntRowNum}`,
+            result: cachedVal,
+          };
+        }
+      }
+    }
+
+    ws.getColumn(1).width = 46;
     ws.getColumn(2).width = 10;
     ws.getColumn(3).width = 12;
     for (let c = 4; c <= 16; c++) ws.getColumn(c).width = 16;
@@ -1215,8 +1381,21 @@ export async function generateFinanceWorkbookBuffer(
       row.getCell(5).value = Number(rowData.opening_balance.toFixed(2));
       row.getCell(5).numFmt = NUM_FMT_RUPIAH;
 
+      // G22: Live SUMIFS formulas linking TB monthly mutations directly to Prog/RKAP Debet (Col U) & Kredit (Col V)
+      const shlPrincipalAdj = rowData.source_items
+        .filter((s) => s.item_id === "shl-principal-adj")
+        .reduce((acc, s) => acc + s.total, 0);
+
       for (let m = 0; m < 12; m++) {
-        row.getCell(6 + m).value = Number((rowData.monthly_mutations[m] ?? 0).toFixed(2));
+        const gCol = colLetter(8 + m);
+        const cachedMut = Number((rowData.monthly_mutations[m] ?? 0).toFixed(2));
+        const baseSumifs = `SUMIFS('${gridSheetName}'!${gCol}$5:${gCol}$${gridLastRow},'${gridSheetName}'!$U$5:$U$${gridLastRow},$A${rNum})-SUMIFS('${gridSheetName}'!${gCol}$5:${gCol}$${gridLastRow},'${gridSheetName}'!$V$5:$V$${gridLastRow},$A${rNum})`;
+        const adjSuffix = m === 0 && Math.abs(shlPrincipalAdj) > 0.01 ? `+(${Number(shlPrincipalAdj.toFixed(2))})` : "";
+        const monthFormula = `IF(${m + 1}<=Input_Asumsi!$C$5,0,${baseSumifs})${adjSuffix}`;
+        row.getCell(6 + m).value = {
+          formula: monthFormula,
+          result: cachedMut,
+        };
         row.getCell(6 + m).numFmt = NUM_FMT_RUPIAH;
       }
 

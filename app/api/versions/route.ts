@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { z } from "zod";
+import { createVersionRequestSchema } from "@/lib/auth/engineSchemas";
 import { runCalculationEngine } from "@/lib/engine/calculationEngine";
 import {
   buildExportFileName,
@@ -18,12 +18,6 @@ import {
   type UserRole,
   type VersionReportSummary,
 } from "@/lib/types/finance";
-
-const createVersionSchema = z.object({
-  engineInput: z.any(),
-  label: z.string().trim().min(2, "Label versi minimal 2 karakter.").max(120),
-  parentVersionId: z.string().uuid().nullable().optional(),
-});
 
 function buildReportSummary(result: CalculationEngineOutput): VersionReportSummary {
   const utangShlM =
@@ -128,15 +122,19 @@ export async function GET(request: NextRequest) {
 }
 
 /**
- * POST /api/versions — Process & Publish an Immutable Scenario Version + Live-Formula XLSX Artifact (FR-16 / FR-17)
+ * POST /api/versions — Process & Publish an Immutable Scenario Version + Verified Live-Formula XLSX Artifact (G10 / G19)
  */
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
-    const parsed = createVersionSchema.safeParse(body);
+    const parsed = createVersionRequestSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
-        { error: "Payload penyimpanan versi tidak valid.", code: "INVALID_PAYLOAD", details: parsed.error.flatten() },
+        {
+          error: "Payload penyimpanan versi tidak valid.",
+          code: "INVALID_PAYLOAD",
+          details: parsed.error.flatten(),
+        },
         { status: 400 }
       );
     }
@@ -144,6 +142,7 @@ export async function POST(request: NextRequest) {
     const engineInput = parsed.data.engineInput as CalculationEngineInput;
     const label = parsed.data.label;
     const parentVersionId = parsed.data.parentVersionId ?? null;
+    const expectedRevision = parsed.data.expectedRevision;
 
     let actorId: string | null = null;
     let actorName = "Pengguna";
@@ -166,12 +165,55 @@ export async function POST(request: NextRequest) {
         const role = profile?.role as UserRole | null;
         if (!profile || !profile.is_active || (role !== "ACCOUNTING" && role !== "ADMIN")) {
           return NextResponse.json(
-            { error: "Hanya Accounting atau Admin yang dapat memproses dan menyimpan versi snapshot.", code: "FORBIDDEN" },
+            {
+              error:
+                "Hanya Accounting atau Admin yang dapat memproses dan menyimpan versi snapshot.",
+              code: "FORBIDDEN",
+            },
             { status: 403 }
           );
         }
         actorId = profile.id;
         actorName = profile.name;
+
+        // G03/G10: Verify authoritative server coverage & optimistic revision if scenario exists in DB
+        if (/^[0-9a-f-]{36}$/i.test(engineInput.scenario.id)) {
+          const { data: dbScenario } = await supabase
+            .from("fiscal_scenarios")
+            .select("revision, data_coverage")
+            .eq("id", engineInput.scenario.id)
+            .maybeSingle();
+
+          if (dbScenario) {
+            if (
+              expectedRevision !== undefined &&
+              dbScenario.revision &&
+              expectedRevision !== dbScenario.revision
+            ) {
+              return NextResponse.json(
+                {
+                  error: `Konflik revisi terdeteksi (revisi Anda: ${expectedRevision}, revisi server: ${dbScenario.revision}).`,
+                  code: "STALE_REVISION",
+                  currentRevision: dbScenario.revision,
+                },
+                { status: 409 }
+              );
+            }
+            if (
+              dbScenario.data_coverage === "PARTIAL_LR_ONLY" &&
+              engineInput.scenario.data_coverage === "FULL"
+            ) {
+              return NextResponse.json(
+                {
+                  error:
+                    "Cakupan data aktual pada server masih PARTIAL_LR_ONLY (belum ada TB & CF aktual yang disetujui).",
+                  code: "COVERAGE_MISMATCH",
+                },
+                { status: 422 }
+              );
+            }
+          }
+        }
       }
     }
 
@@ -211,7 +253,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 2. Generate & QA-validate full 14-sheet live-formula Excel artifact BEFORE committing version (D08 / FR-17)
+    // 2. Generate & QA-validate full 14-sheet live-formula Excel artifact BEFORE committing version
     const fileName = buildExportFileName(sc, versionCode);
     const buffer = await generateFinanceWorkbookBuffer({
       scenario: sc,
@@ -239,7 +281,7 @@ export async function POST(request: NextRequest) {
     if (isServerSupabaseConfigured()) {
       const supabase = await createServerSupabaseClient();
       if (supabase) {
-        // Upload immutable artifact first; only commit DB row after artifact upload succeeds
+        // G19: Strict artifact upload gate — NEVER commit PROCESSED without a verified archived artifact!
         const { error: uploadErr } = await supabase.storage
           .from("exports")
           .upload(storagePath, buffer, {
@@ -248,8 +290,48 @@ export async function POST(request: NextRequest) {
             upsert: false,
           });
 
-        if (uploadErr && !uploadErr.message.toLowerCase().includes("already exists")) {
-          console.error("Artifact upload warning:", uploadErr.message);
+        if (uploadErr) {
+          if (uploadErr.message.toLowerCase().includes("already exists")) {
+            // Verify existing object matches exact SHA-256 before proceeding
+            const { data: existingBlob, error: verifyDlErr } = await supabase.storage
+              .from("exports")
+              .download(storagePath);
+
+            if (verifyDlErr || !existingBlob) {
+              return NextResponse.json(
+                {
+                  error:
+                    "Gagal memverifikasi arsip Excel yang sudah ada di penyimpanan. Publikasi versi dibatalkan.",
+                  code: "ARTIFACT_UPLOAD_FAILED",
+                },
+                { status: 500 }
+              );
+            }
+            const existingBytes = Buffer.from(await existingBlob.arrayBuffer());
+            const existingSha = crypto
+              .createHash("sha256")
+              .update(existingBytes)
+              .digest("hex");
+            if (existingSha !== qa.sha256) {
+              return NextResponse.json(
+                {
+                  error:
+                    "Checksum SHA-256 arsip Excel di penyimpanan tidak cocok. Publikasi versi dibatalkan demi integritas arsip.",
+                  code: "ARTIFACT_UPLOAD_FAILED",
+                },
+                { status: 500 }
+              );
+            }
+          } else {
+            console.error("Artifact upload failed (aborting version commit):", uploadErr.message);
+            return NextResponse.json(
+              {
+                error: `Gagal mengunggah arsip Excel ke penyimpanan (${uploadErr.message}). Versi tidak disimpan agar integritas arsip terjaga.`,
+                code: "ARTIFACT_UPLOAD_FAILED",
+              },
+              { status: 500 }
+            );
+          }
         }
 
         const { data: inserted, error: insErr } = await supabase

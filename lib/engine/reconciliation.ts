@@ -2,6 +2,7 @@ import type {
   CFStatement,
   CoaAccount,
   FiscalScenario,
+  JournalBalanceSummary,
   LineItem,
   LoanFacility,
   NeracaStatement,
@@ -22,6 +23,7 @@ export interface ReconciliationCheckInput {
   neraca: NeracaStatement;
   fundingShortfallMonths: number[];
   limitBreachMonths?: number[];
+  journalBalance?: JournalBalanceSummary;
 }
 
 /**
@@ -43,7 +45,26 @@ export function evaluateReconciliation(
     neraca,
     fundingShortfallMonths,
     limitBreachMonths = [],
+    journalBalance,
   } = input;
+
+  // 0. Per-event & monthly double-entry debit = credit check (G17)
+  if (journalBalance && !journalBalance.balanced) {
+    issues.push({
+      code: "JOURNAL_UNBALANCED",
+      severity: "BLOCKER",
+      title: `Ditemukan jurnal satu sisi atau ketidakseimbangan mutasi bulanan (selisih maks Rp ${Math.round(journalBalance.maxMonthlyImbalanceRupiah).toLocaleString("id-ID")})`,
+      expected: 0,
+      observed: journalBalance.maxMonthlyImbalanceRupiah,
+      difference: journalBalance.maxMonthlyImbalanceRupiah,
+      source:
+        journalBalance.imbalancedEvents.length > 0
+          ? `Pos: ${journalBalance.imbalancedEvents.join(", ")}`
+          : "Posting Jurnal Bulanan",
+      recommendedAction:
+        "Lengkapi pasangan akun GL Debet dan Kredit pada setiap pos sebelum memfinalkan skenario.",
+    });
+  }
 
   // 1. §7.1 Canonical COA Uniqueness Guard (prevents 6 duplicate GL bug Rp 3.605.811.094,33)
   const seenCoa = new Set<string>();
@@ -144,12 +165,20 @@ export function evaluateReconciliation(
     });
   }
 
-  // 7. §7.4 Cash TB vs CF Closing Bridge Check (transparent warning — no hidden plug)
+  // 7. Cash TB vs CF Closing Bridge Check (strict blocker when strictFinalGate is enabled and undocumented; never inserts plugs!)
+  const bridgeEv = scenario.bridge_evidence;
   if (Math.abs(cf.cashTbCfGapMillions) > 0.01) {
+    const severity = bridgeEv?.cashBridgeDocumented
+      ? "INFO"
+      : bridgeEv?.strictFinalGate
+        ? "BLOCKER"
+        : "WARNING";
     issues.push({
       code: "CASH_TB_CF_BRIDGE",
-      severity: "WARNING",
-      title: "Terdapat selisih bridge antara Saldo Kas TB dan Kas Akhir Cash Flow",
+      severity,
+      title: bridgeEv?.cashBridgeDocumented
+        ? "Selisih bridge Saldo Kas TB vs Kas Akhir Cash Flow telah terdokumentasi"
+        : "Terdapat selisih bridge antara Saldo Kas TB dan Kas Akhir Cash Flow",
       expected: cf.tbCashClosingMillions,
       observed: cf.yearEndCash,
       difference: cf.cashTbCfGapMillions,
@@ -159,7 +188,7 @@ export function evaluateReconciliation(
     });
   }
 
-  // 8. §7.4 Loan Principal GL 21421049 vs SHL Facilities Sum Bridge Check
+  // 8. Loan Principal GL 21421049 vs SHL Facilities Sum Bridge Check
   const shlTbRow = trialBalance.find((r) => r.account_code === "21421049");
   if (shlTbRow && loanFacilities.some((f) => f.facility_type === "SHL")) {
     const glShlLiability = Math.max(0, -shlTbRow.closing_balance);
@@ -171,10 +200,17 @@ export function evaluateReconciliation(
     const gapRp = glShlLiability - scheduleShlSum;
 
     if (Math.abs(gapRp) >= 1_000_000) {
+      const severity = bridgeEv?.loanBridgeDocumented
+        ? "INFO"
+        : bridgeEv?.strictFinalGate
+          ? "BLOCKER"
+          : "WARNING";
       issues.push({
         code: "LOAN_PRINCIPAL_GL_BRIDGE",
-        severity: "WARNING",
-        title: "Selisih saldo pokok GL 21421049 vs total jadwal fasilitas SHL",
+        severity,
+        title: bridgeEv?.loanBridgeDocumented
+          ? "Selisih bridge pokok GL 21421049 vs jadwal fasilitas SHL telah terdokumentasi"
+          : "Selisih saldo pokok GL 21421049 vs total jadwal fasilitas SHL",
         expected: scheduleShlSum,
         observed: glShlLiability,
         difference: gapRp,
@@ -185,28 +221,30 @@ export function evaluateReconciliation(
     }
   }
 
-  // 9. §5.2 Over-Budget Warning for RESIDUAL_BUDGET (ACTUAL_PLUS_SPLIT) items
+  // 9. Over-Budget Warning for RESIDUAL_BUDGET (ACTUAL_PLUS_SPLIT) items
   if (scenario.type === "PROGNOSA") {
-    const cutoff = Math.max(1, Math.min(12, scenario.cutoff_month));
-    for (const item of calculatedLineItems) {
-      if (item.section === "CASH_OUT" || item.projection_method !== "ACTUAL_PLUS_SPLIT") continue;
-      if (item.annual_budget <= 0) continue;
-      let ytd = 0;
-      for (let m = 0; m < cutoff; m++) {
-        ytd += item.monthly[m] ?? 0;
-      }
-      if (ytd > item.annual_budget + 1) {
-        issues.push({
-          code: "OVER_BUDGET",
-          severity: "WARNING",
-          title: `Realisasi YTD "${item.item_name}" melebihi anggaran tahunan`,
-          expected: item.annual_budget,
-          observed: ytd,
-          difference: ytd - item.annual_budget,
-          source: `Pos ${item.item_name} (GL ${item.debit_account ?? "-"})`,
-          recommendedAction:
-            "Sisa bulan di-set Rp 0 otomatis (tidak menciptakan biaya negatif). Lakukan override manual jika masih ada estimasi biaya sisa tahun.",
-        });
+    const cutoff = Math.max(0, Math.min(12, scenario.cutoff_month));
+    if (cutoff > 0) {
+      for (const item of calculatedLineItems) {
+        if (item.section === "CASH_OUT" || item.projection_method !== "ACTUAL_PLUS_SPLIT") continue;
+        if (item.annual_budget <= 0) continue;
+        let ytd = 0;
+        for (let m = 0; m < cutoff; m++) {
+          ytd += item.monthly[m] ?? 0;
+        }
+        if (ytd > item.annual_budget + 1) {
+          issues.push({
+            code: "OVER_BUDGET",
+            severity: "WARNING",
+            title: `Realisasi YTD "${item.item_name}" melebihi anggaran tahunan`,
+            expected: item.annual_budget,
+            observed: ytd,
+            difference: ytd - item.annual_budget,
+            source: `Pos ${item.item_name} (GL ${item.debit_account ?? "-"})`,
+            recommendedAction:
+              "Sisa bulan di-set Rp 0 otomatis (tidak menciptakan biaya negatif). Lakukan override manual jika masih ada estimasi biaya sisa tahun.",
+          });
+        }
       }
     }
   }

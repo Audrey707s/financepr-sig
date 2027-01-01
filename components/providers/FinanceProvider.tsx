@@ -12,6 +12,7 @@ import {
   distributeAnnualTarget,
   runCalculationEngine,
 } from "@/lib/engine/calculationEngine";
+import { buildRkapOpeningFromClosingPrognosa } from "@/lib/engine/baselineRollover";
 import {
   SCENARIO_PROG_2026_ID,
   SCENARIO_RKAP_2027_ID,
@@ -168,10 +169,19 @@ interface FinanceContextValue {
     rows: Array<{ account_code: string; item_name: string; annual_budget: number }>
   ) => { updatedCount: number };
 
-  // Tarik Otomatis dari RKAP Final ke Prognosa Tahun Tersebut
+  // Tarik Otomatis dari RKAP Final ke Prognosa Tahun Tersebut (cutoff_month = 0 jika belum ada realisasi)
   createOrSyncPrognosaFromFinalRkap: (
     rkapScenarioId: string
   ) => { ok: boolean; message: string; scenarioId?: string; itemCount?: number };
+
+  // Rollover Otomatis dari Closing Prognosa ke RKAP Tahun Berikutnya (G07)
+  createRkapFromClosingPrognosa: (
+    prognosaScenarioId: string
+  ) => { ok: boolean; message: string; scenarioId?: string };
+
+  // Server-side draft sync state (G01)
+  draftSyncStatus: "idle" | "saving" | "saved" | "conflict" | "error";
+  saveActiveDraftToServer: () => Promise<{ ok: boolean; message: string }>;
 
   whatIf: WhatIfAdjustments;
   setWhatIf: (w: WhatIfAdjustments) => void;
@@ -186,7 +196,16 @@ interface FinanceContextValue {
   updateLoanFacilityPrincipal: (facilityId: string, principal: number) => void;
   addLoanFacility: (facility: Omit<LoanFacility, "id" | "scenario_id">) => void;
   deleteLoanFacility: (facilityId: string) => void;
-  updateLoanDrawdown: (facilityId: string, month: number, amount: number) => void;
+  updateLoanDrawdown: (
+    facilityId: string,
+    month: number,
+    amount: number,
+    options?: {
+      isManualOverride?: boolean;
+      transactionDate?: string | null;
+      eventType?: "DRAW" | "REPAY";
+    }
+  ) => void;
   resetLoanFacilitiesToDefault: () => void;
   updatePayrollBaseSalary: (payrollId: string, baseSalary: number) => void;
   updatePayrollField: (
@@ -314,8 +333,23 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [SCENARIO_RKAP_2027_ID]: 12_194_555,
   });
 
-  const [assetModules, setAssetModules] = useState<AssetModule[]>(SEED_ASSET_MODULES_2026);
+  // G09: Per-scenario AssetModule isolation (editing Scenario A never mutates Scenario B!)
+  const [assetModulesByScenario, setAssetModulesByScenario] = useState<
+    Record<string, AssetModule[]>
+  >({
+    [SCENARIO_PROG_2026_ID]: SEED_ASSET_MODULES_2026.map((m) => ({
+      ...m,
+      scenario_id: SCENARIO_PROG_2026_ID,
+    })),
+    [SCENARIO_RKAP_2027_ID]: SEED_ASSET_MODULES_2026.map((m) => ({
+      ...m,
+      scenario_id: SCENARIO_RKAP_2027_ID,
+    })),
+  });
   const [assumptions, setAssumptions] = useState<AssumptionItem[]>(SEED_ASSUMPTIONS);
+  const [draftSyncStatus, setDraftSyncStatus] = useState<
+    "idle" | "saving" | "saved" | "conflict" | "error"
+  >("idle");
 
   const [whatIf, setWhatIf] = useState<WhatIfAdjustments>({});
   const [displayUnit, setDisplayUnit] = useState<DisplayUnit>("MILLION");
@@ -329,8 +363,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   );
   const [hydratedLocal, setHydratedLocal] = useState(false);
 
-  // Hydrate persisted state from localStorage so edits & locked months survive refreshes
+  // G01: Only hydrate & persist localStorage in offline/demo mode (when Supabase is NOT connected).
+  // When Supabase is connected, server `fiscal_scenarios.draft_payload` is authoritative!
   useEffect(() => {
+    if (supabaseConnected) {
+      setHydratedLocal(true);
+      return;
+    }
     try {
       const raw = window.localStorage.getItem(LOCAL_PERSIST_KEY);
       if (raw) {
@@ -339,7 +378,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           facilitiesByScenario?: Record<string, LoanFacility[]>;
           drawdownsByScenario?: Record<string, LoanDrawdown[]>;
           payrollByScenario?: Record<string, PayrollGroup[]>;
-          assetModules?: AssetModule[];
+          assetModulesByScenario?: Record<string, AssetModule[]>;
           scenarioMeta?: Record<
             string,
             {
@@ -373,8 +412,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             ...parsed.payrollByScenario,
           }));
         }
-        if (Array.isArray(parsed.assetModules) && parsed.assetModules.length > 0) {
-          setAssetModules(parsed.assetModules);
+        if (parsed.assetModulesByScenario && typeof parsed.assetModulesByScenario === "object") {
+          setAssetModulesByScenario((prev) => ({
+            ...prev,
+            ...parsed.assetModulesByScenario,
+          }));
         }
         if (parsed.scenarioMeta && typeof parsed.scenarioMeta === "object") {
           setScenarios((prev) =>
@@ -397,10 +439,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setHydratedLocal(true);
     }
-  }, []);
+  }, [supabaseConnected]);
 
   useEffect(() => {
-    if (!hydratedLocal) return;
+    if (!hydratedLocal || supabaseConnected) return;
     try {
       const scenarioMeta: Record<
         string,
@@ -424,7 +466,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           facilitiesByScenario,
           drawdownsByScenario,
           payrollByScenario,
-          assetModules,
+          assetModulesByScenario,
           scenarioMeta,
         })
       );
@@ -433,11 +475,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [
     hydratedLocal,
+    supabaseConnected,
     lineItemsByScenario,
     facilitiesByScenario,
     drawdownsByScenario,
     payrollByScenario,
-    assetModules,
+    assetModulesByScenario,
     scenarios,
   ]);
 
@@ -530,7 +573,44 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       ]);
 
       if (scRes.data && scRes.data.length > 0) {
-        const dbScenarios = scRes.data as FiscalScenario[];
+        type DbScenarioRow = FiscalScenario & {
+          draft_payload?: {
+            openingBalances?: OpeningBalance[];
+            lineItems?: LineItem[];
+            loanFacilities?: LoanFacility[];
+            loanDrawdowns?: LoanDrawdown[];
+            payrollGroups?: PayrollGroup[];
+            assetModules?: AssetModule[];
+            beginningCashRupiah?: number;
+          } | null;
+        };
+        const dbScenarios = scRes.data as DbScenarioRow[];
+        // G01: Hydrate authoritative server-persisted draft_payload per scenario
+        for (const row of dbScenarios) {
+          const dp = row.draft_payload;
+          if (!dp || typeof dp !== "object") continue;
+          if (Array.isArray(dp.lineItems) && dp.lineItems.length > 0) {
+            setLineItemsByScenario((prev) => ({ ...prev, [row.id]: dp.lineItems! }));
+          }
+          if (Array.isArray(dp.loanFacilities)) {
+            setFacilitiesByScenario((prev) => ({ ...prev, [row.id]: dp.loanFacilities! }));
+          }
+          if (Array.isArray(dp.loanDrawdowns)) {
+            setDrawdownsByScenario((prev) => ({ ...prev, [row.id]: dp.loanDrawdowns! }));
+          }
+          if (Array.isArray(dp.payrollGroups)) {
+            setPayrollByScenario((prev) => ({ ...prev, [row.id]: dp.payrollGroups! }));
+          }
+          if (Array.isArray(dp.assetModules)) {
+            setAssetModulesByScenario((prev) => ({ ...prev, [row.id]: dp.assetModules! }));
+          }
+          if (Array.isArray(dp.openingBalances)) {
+            setOpeningBalancesByScenario((prev) => ({ ...prev, [row.id]: dp.openingBalances! }));
+          }
+          if (typeof dp.beginningCashRupiah === "number" && Number.isFinite(dp.beginningCashRupiah)) {
+            setBeginningCashByScenario((prev) => ({ ...prev, [row.id]: dp.beginningCashRupiah! }));
+          }
+        }
         setScenarios((prev) => {
           const prevById = new Map(prev.map((s) => [s.id, s]));
           const dbIds = new Set(dbScenarios.map((s) => s.id));
@@ -708,7 +788,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           payrollByScenario[sc.id] ??
           payrollByScenario[fallbackId] ??
           (isRkap ? SEED_PAYROLL_GROUPS_2027 : SEED_PAYROLL_GROUPS_2026),
-        assetModules,
+        assetModules:
+          assetModulesByScenario[sc.id] ??
+          assetModulesByScenario[fallbackId] ??
+          SEED_ASSET_MODULES_2026,
         beginningCashRupiah:
           beginningCashByScenario[sc.id] ?? (isRkap ? 12_194_555 : 301_000_000),
         baselineExistingShlPrincipal,
@@ -722,7 +805,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       facilitiesByScenario,
       drawdownsByScenario,
       payrollByScenario,
-      assetModules,
+      assetModulesByScenario,
       beginningCashByScenario,
       whatIf,
     ]
@@ -1136,12 +1219,17 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         scenario_id: newId,
       }));
       const cloneOpening = (openingBalancesByScenario[srcKey] ?? []).map((ob) => ({ ...ob }));
+      const cloneAssets = (assetModulesByScenario[srcKey] ?? SEED_ASSET_MODULES_2026).map((am) => ({
+        ...am,
+        scenario_id: newId,
+      }));
 
       setScenarios((prev) => [...prev, forkedScenario]);
       setLineItemsByScenario((prev) => ({ ...prev, [newId]: cloneLineItems }));
       setFacilitiesByScenario((prev) => ({ ...prev, [newId]: cloneFacs }));
       setDrawdownsByScenario((prev) => ({ ...prev, [newId]: cloneDraws }));
       setPayrollByScenario((prev) => ({ ...prev, [newId]: clonePayroll }));
+      setAssetModulesByScenario((prev) => ({ ...prev, [newId]: cloneAssets }));
       setOpeningBalancesByScenario((prev) => ({ ...prev, [newId]: cloneOpening }));
       setBeginningCashByScenario((prev) => ({
         ...prev,
@@ -1162,6 +1250,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       facilitiesByScenario,
       drawdownsByScenario,
       payrollByScenario,
+      assetModulesByScenario,
       openingBalancesByScenario,
       appendAudit,
     ]
@@ -1578,12 +1667,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
+      // G08: Never mark Jan RKAP budget as actual! Start at cutoff_month: 0 when no actuals uploaded yet
       const nextProgScenario: FiscalScenario = {
         id: progId,
         name: existingProg?.name ?? `Prognosa ${sourceRkap.year} (Baseline RKAP ${sourceRkap.year})`,
         year: sourceRkap.year,
         type: "PROGNOSA",
-        cutoff_month: existingProg?.cutoff_month ?? 1,
+        cutoff_month: existingProg?.cutoff_month ?? 0,
         with_shl: sourceRkap.with_shl,
         status: "DRAFT",
         base_scenario_id: sourceRkap.id,
@@ -1614,6 +1704,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         [progId]: sourceInput.payrollGroups.map((pg) => ({ ...pg, scenario_id: progId })),
       }));
+      setAssetModulesByScenario((prev) => ({
+        ...prev,
+        [progId]: sourceInput.assetModules.map((am) => ({ ...am, scenario_id: progId })),
+      }));
       setOpeningBalancesByScenario((prev) => ({
         ...prev,
         [progId]: [...sourceInput.openingBalances],
@@ -1631,13 +1725,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         target_prognosa: nextProgScenario.name,
         pos_synced: plCount,
         budget_locked: true,
+        cutoff_month: nextProgScenario.cutoff_month,
       });
 
       return {
         ok: true,
         scenarioId: progId,
         itemCount: plCount,
-        message: `Berhasil menarik ${plCount} pos Anggaran dari "${sourceRkap.name} (FINAL)" ke "${nextProgScenario.name}" dan mengunci Anggaran Awal Tahun.`,
+        message: `Berhasil menarik ${plCount} pos Anggaran dari "${sourceRkap.name} (FINAL)" ke "${nextProgScenario.name}" (Cut-off 0 — siap impor realisasi Januari).`,
       };
     },
     [
@@ -1648,6 +1743,168 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       appendAudit,
     ]
   );
+
+  // G07: Authoritative Year-End Rollover from Closing Prognosa to Next-Year RKAP
+  const createRkapFromClosingPrognosa = useCallback(
+    (prognosaScenarioId: string) => {
+      if (
+        !(currentUser.role === "ACCOUNTING" || currentUser.role === "ADMIN") ||
+        !currentUser.is_active
+      ) {
+        return {
+          ok: false,
+          message: "Hanya role Accounting atau Admin yang dapat membuat RKAP dari Closing Prognosa.",
+        };
+      }
+      const sourceProg = scenarios.find(
+        (s) => s.id === prognosaScenarioId && s.type === "PROGNOSA"
+      );
+      if (!sourceProg) {
+        return { ok: false, message: "Skenario sumber Prognosa tidak ditemukan." };
+      }
+
+      const sourceInput = buildEngineInputForScenario(sourceProg, false);
+      const sourceOutput = runCalculationEngine(sourceInput);
+      const targetYear = sourceProg.year + 1;
+      const targetId =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `rkap-${targetYear}-${Date.now()}`;
+
+      const rollover = buildRkapOpeningFromClosingPrognosa({
+        sourceScenario: sourceProg,
+        sourceOutput,
+        sourceLoanFacilities: sourceInput.loanFacilities,
+        targetYear,
+        targetScenarioId: targetId,
+      });
+
+      const nextRkapScenario: FiscalScenario = {
+        id: targetId,
+        entity_code: sourceProg.entity_code ?? "SIA",
+        name: `RKAP ${targetYear} (Rollover dari ${sourceProg.name})`,
+        year: targetYear,
+        type: "RKAP",
+        cutoff_month: 0,
+        with_shl: true,
+        status: "DRAFT",
+        base_scenario_id: sourceProg.id,
+        baseline_version_id: rollover.summary.baselineVersionId,
+        assumption_version: 1,
+        revision: 1,
+        data_coverage: "FULL",
+        funding_policy: { ...DEFAULT_FUNDING_POLICY, autoProposeShl: true },
+        operational_volume_ton: 60_000,
+        updated_at: new Date().toISOString(),
+      };
+
+      const templateLines = (
+        lineItemsByScenario[SCENARIO_RKAP_2027_ID] ?? SEED_LINE_ITEMS_RKAP_2027
+      ).map((li) => ({
+        ...li,
+        id: `r${targetYear}-${li.id}`,
+        scenario_id: targetId,
+        monthly: [...li.monthly],
+        manual_overrides: new Array<number | null>(12).fill(null),
+      }));
+
+      setScenarios((prev) => [...prev, nextRkapScenario]);
+      setOpeningBalancesByScenario((prev) => ({
+        ...prev,
+        [targetId]: rollover.openingBalances,
+      }));
+      setBeginningCashByScenario((prev) => ({
+        ...prev,
+        [targetId]: rollover.beginningCashRupiah,
+      }));
+      setFacilitiesByScenario((prev) => ({
+        ...prev,
+        [targetId]: rollover.rolledFacilities,
+      }));
+      setDrawdownsByScenario((prev) => ({ ...prev, [targetId]: [] }));
+      setLineItemsByScenario((prev) => ({ ...prev, [targetId]: templateLines }));
+      setPayrollByScenario((prev) => ({
+        ...prev,
+        [targetId]: sourceInput.payrollGroups.map((pg) => ({ ...pg, scenario_id: targetId })),
+      }));
+      setAssetModulesByScenario((prev) => ({
+        ...prev,
+        [targetId]: sourceInput.assetModules.map((am) => ({ ...am, scenario_id: targetId })),
+      }));
+      setActiveScenarioId(targetId);
+
+      appendAudit("Rollover Closing Prognosa ke RKAP", nextRkapScenario.name, null, {
+        source_prognosa: sourceProg.name,
+        closed_pl_net_income_rp: rollover.summary.closedPlNetIncomeRupiah,
+        is_opening_balanced: rollover.summary.isOpeningBalanced,
+        rolled_facilities: rollover.summary.rolledFacilitiesCount,
+      });
+
+      return {
+        ok: true,
+        scenarioId: targetId,
+        message: `RKAP ${targetYear} berhasil dibuat dari saldo akhir ${sourceProg.name} (selisih TB awal Rp ${rollover.summary.totalOpeningBalanceCheckRupiah}, ${rollover.summary.rolledFacilitiesCount} fasilitas pinjaman).`,
+      };
+    },
+    [
+      currentUser,
+      scenarios,
+      buildEngineInputForScenario,
+      lineItemsByScenario,
+      appendAudit,
+    ]
+  );
+
+  // G01: Persist active scenario working draft to server `fiscal_scenarios.draft_payload` with optimistic revision
+  const saveActiveDraftToServer = useCallback(async () => {
+    if (!supabaseConnected || !canEditActiveScenario) {
+      return { ok: true, message: "Tersimpan secara lokal." };
+    }
+    setDraftSyncStatus("saving");
+    try {
+      const res = await fetch(`/api/drafts/${activeScenario.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expectedRevision: activeScenario.revision,
+          draftPayload: {
+            scenario: activeScenario,
+            openingBalances: activeEngineInput.openingBalances,
+            lineItems: activeEngineInput.lineItems,
+            loanFacilities: activeEngineInput.loanFacilities,
+            loanDrawdowns: activeEngineInput.loanDrawdowns,
+            payrollGroups: activeEngineInput.payrollGroups,
+            assetModules: activeEngineInput.assetModules,
+            beginningCashRupiah: activeEngineInput.beginningCashRupiah,
+            whatIf: activeEngineInput.whatIf,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 409) {
+        setDraftSyncStatus("conflict");
+        return { ok: false, message: data.error ?? "Konflik revisi draft di server." };
+      }
+      if (!res.ok) {
+        setDraftSyncStatus("error");
+        return { ok: false, message: data.error ?? "Gagal menyimpan draft ke server." };
+      }
+      if (typeof data.revision === "number") {
+        setScenarios((prev) =>
+          prev.map((s) =>
+            s.id === activeScenario.id
+              ? { ...s, revision: data.revision, updated_at: data.updatedAt ?? s.updated_at }
+              : s
+          )
+        );
+      }
+      setDraftSyncStatus("saved");
+      return { ok: true, message: `Draft tersimpan ke server (revisi ${data.revision ?? activeScenario.revision ?? 1}).` };
+    } catch {
+      setDraftSyncStatus("error");
+      return { ok: false, message: "Gagal menghubungi server untuk menyimpan draft." };
+    }
+  }, [supabaseConnected, canEditActiveScenario, activeScenario, activeEngineInput]);
 
   const commitWhatIfToRkapDraft = useCallback(() => {
     if (!canEditActiveScenario || activeScenario.type !== "RKAP") return;
@@ -1761,9 +2018,21 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const updateLoanDrawdown = useCallback(
-    (facilityId: string, month: number, amount: number) => {
+    (
+      facilityId: string,
+      month: number,
+      amount: number,
+      options?: {
+        isManualOverride?: boolean;
+        transactionDate?: string | null;
+        eventType?: "DRAW" | "REPAY";
+      }
+    ) => {
       if (!canEditActiveScenario || month < 1 || month > 12) return;
-      const safeAmount = Math.max(0, Number.isFinite(amount) ? amount : 0);
+      const finiteAmt = Number.isFinite(amount) ? amount : 0;
+      const eventType = options?.eventType ?? (finiteAmt < 0 ? "REPAY" : "DRAW");
+      const safeAmount = eventType === "REPAY" ? Math.abs(finiteAmt) : Math.max(0, finiteAmt);
+      const isManualOverride = options?.isManualOverride ?? true;
       const storageKey = getScenarioStorageKey(activeScenario);
       setDrawdownsByScenario((prev) => {
         const list = prev[storageKey] ?? [];
@@ -1771,13 +2040,33 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         const nextList = exists
           ? list.map((d) =>
               d.facility_id === facilityId && d.month === month
-                ? { ...d, amount: safeAmount }
+                ? {
+                    ...d,
+                    amount: safeAmount,
+                    event_type: eventType,
+                    transaction_date: options?.transactionDate ?? d.transaction_date ?? null,
+                    is_manual_override: isManualOverride,
+                  }
                 : d
             )
-          : [...list, { facility_id: facilityId, month, amount: safeAmount }];
+          : [
+              ...list,
+              {
+                facility_id: facilityId,
+                month,
+                amount: safeAmount,
+                event_type: eventType,
+                transaction_date: options?.transactionDate ?? null,
+                is_manual_override: isManualOverride,
+              },
+            ];
         return { ...prev, [storageKey]: nextList };
       });
-      appendAudit("Ubah Pencairan Pinjaman", `${facilityId} (Bulan ${month})`, null, { amount: safeAmount });
+      appendAudit("Ubah Pencairan Pinjaman", `${facilityId} (Bulan ${month})`, null, {
+        amount: safeAmount,
+        event_type: eventType,
+        is_manual_override: isManualOverride,
+      });
       bumpAssumptionVersion();
     },
     [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
@@ -1840,52 +2129,62 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
   );
 
+  // G09: Per-scenario AssetModule mutations (never leak across scenarios!)
   const updateAssetModuleAmount = useCallback(
     (moduleId: string, amount: number) => {
       if (!canEditActiveScenario) return;
       const safeVal = Math.max(0, Number.isFinite(amount) ? amount : 0);
-      setAssetModules((prev) =>
-        prev.map((m) => {
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setAssetModulesByScenario((prev) => {
+        const list = prev[storageKey] ?? SEED_ASSET_MODULES_2026.map((m) => ({ ...m, scenario_id: storageKey }));
+        const updated = list.map((m) => {
           if (m.id !== moduleId) return m;
-          appendAudit("Ubah Modul Aset", m.item_name, { amount: m.amount }, { amount: safeVal });
+          appendAudit("Ubah Modul Aset", `${activeScenario.name} — ${m.item_name}`, { amount: m.amount }, { amount: safeVal });
           return { ...m, amount: safeVal };
-        })
-      );
+        });
+        return { ...prev, [storageKey]: updated };
+      });
       bumpAssumptionVersion();
     },
-    [canEditActiveScenario, appendAudit, bumpAssumptionVersion]
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
   );
 
   const updateAssetModulePercentage = useCallback(
     (moduleId: string, percentage: number) => {
       if (!canEditActiveScenario) return;
       const safePct = Math.max(0, Number.isFinite(percentage) ? percentage : 0);
-      setAssetModules((prev) =>
-        prev.map((m) => {
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setAssetModulesByScenario((prev) => {
+        const list = prev[storageKey] ?? SEED_ASSET_MODULES_2026.map((m) => ({ ...m, scenario_id: storageKey }));
+        const updated = list.map((m) => {
           if (m.id !== moduleId) return m;
-          appendAudit("Ubah Persentase Jamrek", m.item_name, { percentage: m.percentage }, { percentage: safePct });
+          appendAudit("Ubah Persentase Jamrek", `${activeScenario.name} — ${m.item_name}`, { percentage: m.percentage }, { percentage: safePct });
           return { ...m, percentage: safePct };
-        })
-      );
+        });
+        return { ...prev, [storageKey]: updated };
+      });
       bumpAssumptionVersion();
     },
-    [canEditActiveScenario, appendAudit, bumpAssumptionVersion]
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
   );
 
   const updateAssetModuleEconomicImpact = useCallback(
     (moduleId: string, economicImpact: number) => {
       if (!canEditActiveScenario) return;
       const safeVal = Math.max(0, Number.isFinite(economicImpact) ? economicImpact : 0);
-      setAssetModules((prev) =>
-        prev.map((m) => {
+      const storageKey = getScenarioStorageKey(activeScenario);
+      setAssetModulesByScenario((prev) => {
+        const list = prev[storageKey] ?? SEED_ASSET_MODULES_2026.map((m) => ({ ...m, scenario_id: storageKey }));
+        const updated = list.map((m) => {
           if (m.id !== moduleId) return m;
-          appendAudit("Ubah Dampak SHL", m.item_name, { economic_impact: m.economic_impact }, { economic_impact: safeVal });
+          appendAudit("Ubah Dampak SHL", `${activeScenario.name} — ${m.item_name}`, { economic_impact: m.economic_impact }, { economic_impact: safeVal });
           return { ...m, economic_impact: safeVal };
-        })
-      );
+        });
+        return { ...prev, [storageKey]: updated };
+      });
       bumpAssumptionVersion();
     },
-    [canEditActiveScenario, appendAudit, bumpAssumptionVersion]
+    [canEditActiveScenario, activeScenario, getScenarioStorageKey, appendAudit, bumpAssumptionVersion]
   );
 
   const finalizeActiveScenario = useCallback(async () => {
@@ -2025,6 +2324,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     updateLineItemAnnualBudget,
     applyImportedBudgets,
     createOrSyncPrognosaFromFinalRkap,
+    createRkapFromClosingPrognosa,
+    draftSyncStatus,
+    saveActiveDraftToServer,
     whatIf,
     setWhatIf,
     commitWhatIfToRkapDraft,
@@ -2032,7 +2334,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     loanFacilities: facilitiesByScenario[activeStorageKey] ?? SEED_LOAN_FACILITIES_PROG_2026,
     loanDrawdowns: drawdownsByScenario[activeStorageKey] ?? SEED_LOAN_DRAWDOWNS_PROG_2026,
     payrollGroups: payrollByScenario[activeStorageKey] ?? SEED_PAYROLL_GROUPS_2026,
-    assetModules,
+    assetModules: assetModulesByScenario[activeStorageKey] ?? SEED_ASSET_MODULES_2026,
     updateLoanFacilityRate,
     updateLoanFacilityPrincipal,
     addLoanFacility,

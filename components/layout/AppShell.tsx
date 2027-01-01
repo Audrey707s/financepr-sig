@@ -69,7 +69,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const cutoffLabel =
     activeScenario.type === "PROGNOSA"
-      ? `Realisasi s.d. ${MONTH_FULL_NAMES[activeScenario.cutoff_month - 1]}`
+      ? activeScenario.cutoff_month <= 0
+        ? "Belum Ada Realisasi (Cut-off 0)"
+        : `Realisasi s.d. ${MONTH_FULL_NAMES[activeScenario.cutoff_month - 1]}`
       : "Proyeksi 12 Bulan";
 
   return (

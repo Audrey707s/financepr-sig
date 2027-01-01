@@ -7,6 +7,9 @@ export interface WorkbookValidationReport {
   sizeBytes: number;
   sheetNames: string[];
   formulaCount: number;
+  tbMonthlyFormulaCount: number;
+  fundingCfFormulaCount: number;
+  overrideAutoFormulaCount: number;
   hasExternalLinks: boolean;
   hasMacros: boolean;
   errorCells: Array<{ sheet: string; address: string; value: string }>;
@@ -42,15 +45,27 @@ export async function validateGeneratedWorkbook(
 
   const sheetNames = wb.worksheets.map((ws) => ws.name);
   let formulaCount = 0;
+  let tbMonthlyFormulaCount = 0;
+  let fundingCfFormulaCount = 0;
+  let overrideAutoFormulaCount = 0;
   const errorCells: Array<{ sheet: string; address: string; value: string }> = [];
 
   for (const ws of wb.worksheets) {
-    ws.eachRow((row) => {
-      row.eachCell((cell) => {
+    ws.eachRow((row, rowNum) => {
+      row.eachCell((cell, colNum) => {
         const val = cell.value;
         if (val && typeof val === "object" && "formula" in val && typeof val.formula === "string") {
           formulaCount++;
           const fStr = val.formula;
+          if (ws.name === "TB" && rowNum >= 5 && colNum >= 6 && colNum <= 17 && fStr.includes("SUMIFS")) {
+            tbMonthlyFormulaCount++;
+          }
+          if (ws.name === "Bunga_Funding" && fStr.includes("CF!")) {
+            fundingCfFormulaCount++;
+          }
+          if (ws.name === "Override" && rowNum >= 4 && colNum >= 5 && colNum <= 16) {
+            overrideAutoFormulaCount++;
+          }
           if (EXCEL_ERROR_TOKENS.some((tok) => fStr.includes(tok))) {
             errorCells.push({ sheet: ws.name, address: cell.address, value: fStr });
           }
@@ -100,6 +115,9 @@ export async function validateGeneratedWorkbook(
     sizeBytes,
     sheetNames,
     formulaCount,
+    tbMonthlyFormulaCount,
+    fundingCfFormulaCount,
+    overrideAutoFormulaCount,
     hasExternalLinks,
     hasMacros,
     errorCells,

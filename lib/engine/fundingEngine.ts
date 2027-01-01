@@ -98,6 +98,17 @@ export function computeAutoShlSchedule(input: AutoShlScheduleInput): AutoShlSche
       effectiveDraw = 0;
     } else if (manualVal !== null) {
       effectiveDraw = Math.max(0, manualVal);
+      // G14/G15: Enforce facilityLimitRupiah on MANUAL overrides too (never silent breach!)
+      if (
+        isForecastMonth &&
+        input.facilityLimitRupiah !== null &&
+        input.facilityLimitRupiah !== undefined
+      ) {
+        const remainingCap = Math.max(0, input.facilityLimitRupiah - cumulativeNewShlDrawn);
+        if (effectiveDraw > remainingCap + 0.01 && !limitBreachMonths.includes(m + 1)) {
+          limitBreachMonths.push(m + 1);
+        }
+      }
     } else if (input.policy.autoProposeShl) {
       effectiveDraw = proposedAuto;
     } else {

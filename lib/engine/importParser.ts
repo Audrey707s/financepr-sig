@@ -1,12 +1,46 @@
 import ExcelJS from "exceljs";
 
-export type ImportInputMode = "MOVEMENT" | "YTD";
+export type ImportDatasetType = "GL_MOVEMENT" | "TB_CLOSING" | "CF_MOVEMENT";
+export type ImportInputMode = "MOVEMENT" | "YTD" | "BALANCE";
 export type ImportUnit = "IDR" | "THOUSAND" | "MILLION";
 
 export interface RealisasiParseOptions {
+  datasetType?: ImportDatasetType;
   inputMode?: ImportInputMode;
   unit?: ImportUnit;
-  cutoffMonth?: number; // optional explicit cutoff for YTD differencing
+  cutoffMonth?: number; // optional explicit cutoff for YTD differencing or trailing zero preservation
+}
+
+export function parseStrictDatasetType(raw: string | null | undefined): ImportDatasetType | null {
+  if (!raw || raw.trim() === "") return "GL_MOVEMENT";
+  const upper = raw.trim().toUpperCase();
+  if (upper === "GL_MOVEMENT" || upper === "TB_CLOSING" || upper === "CF_MOVEMENT") {
+    return upper;
+  }
+  return null;
+}
+
+export function parseStrictInputMode(
+  raw: string | null | undefined,
+  datasetType: ImportDatasetType = "GL_MOVEMENT"
+): ImportInputMode | null {
+  if (!raw || raw.trim() === "") {
+    return datasetType === "TB_CLOSING" ? "BALANCE" : "MOVEMENT";
+  }
+  const upper = raw.trim().toUpperCase();
+  if (upper === "MOVEMENT" || upper === "YTD" || upper === "BALANCE") {
+    return upper;
+  }
+  return null;
+}
+
+export function parseStrictUnit(raw: string | null | undefined): ImportUnit | null {
+  if (!raw || raw.trim() === "") return "IDR";
+  const upper = raw.trim().toUpperCase();
+  if (upper === "IDR" || upper === "THOUSAND" || upper === "MILLION") {
+    return upper;
+  }
+  return null;
 }
 
 export interface ParsedRealisasiRow {
@@ -68,9 +102,11 @@ export function getUnitMultiplier(unit: ImportUnit = "IDR"): number {
 }
 
 /**
- * D02 / §4.1: Converts cumulative YTD values into monthly movements:
- *   Jan = YTD[0], Month m = YTD[m] - YTD[m-1] for m <= cutoffIdx.
- *   Months after cutoff remain 0 (never produces phantom negative reversal on trailing zero months).
+ * Converts cumulative YTD values into monthly movements:
+ *   Jan = YTD[0], Month m = YTD[m] - YTD[m-1] for m < effectiveCutoff.
+ *   - Supports negative reversals & zero crossings (e.g. 100 -> 0 -> -10 yields [100, -100, -10]).
+ *   - When explicit cutoffMonth is provided, preserves trailing explicit zero at cutoffMonth.
+ *   - Months after effectiveCutoff remain 0 (never produces phantom negative reversal on blank forecast months).
  */
 export function convertYtdToMonthlyMovements(
   ytdMonthly: number[],
@@ -79,7 +115,10 @@ export function convertYtdToMonthlyMovements(
   const padded = [...ytdMonthly];
   while (padded.length < 12) padded.push(0);
 
-  let effectiveCutoff = cutoffMonth ?? 0;
+  let effectiveCutoff =
+    cutoffMonth !== undefined && Number.isInteger(cutoffMonth)
+      ? Math.max(0, Math.min(12, cutoffMonth))
+      : 0;
   if (!effectiveCutoff) {
     for (let m = 11; m >= 0; m--) {
       if (Math.abs(padded[m]) > 1e-9) {
@@ -175,9 +214,25 @@ export function parseRealisasiCsv(
   csvText: string,
   options?: RealisasiParseOptions
 ): ImportParseResult {
-  const inputMode: ImportInputMode = options?.inputMode ?? "MOVEMENT";
+  const datasetType: ImportDatasetType = options?.datasetType ?? "GL_MOVEMENT";
+  const inputMode: ImportInputMode =
+    options?.inputMode ?? (datasetType === "TB_CLOSING" ? "BALANCE" : "MOVEMENT");
   const unit: ImportUnit = options?.unit ?? "IDR";
   const unitMult = getUnitMultiplier(unit);
+
+  if (datasetType === "TB_CLOSING" && inputMode === "YTD") {
+    return {
+      valid: false,
+      rows: [],
+      errors: [
+        {
+          rowNumber: 0,
+          field: "inputMode",
+          message: "Dataset TB_CLOSING adalah saldo akhir (BALANCE), tidak boleh didiferensiasi sebagai YTD.",
+        },
+      ],
+    };
+  }
 
   const lines = csvText
     .split(/\r?\n/)
@@ -245,7 +300,7 @@ export function parseRealisasiCsv(
     }
 
     const monthly =
-      inputMode === "YTD"
+      inputMode === "YTD" && datasetType !== "TB_CLOSING"
         ? convertYtdToMonthlyMovements(rawMonthly, options?.cutoffMonth)
         : rawMonthly;
 
@@ -257,7 +312,12 @@ export function parseRealisasiCsv(
     });
   }
 
-  const { detectedCutoffMonth, monthlyTotals } = computeDetectedCutoffAndTotals(rows);
+  const { detectedCutoffMonth: autoDetectedCutoff, monthlyTotals } =
+    computeDetectedCutoffAndTotals(rows);
+  const detectedCutoffMonth =
+    options?.cutoffMonth && options.cutoffMonth >= 1 && options.cutoffMonth <= 12
+      ? Math.max(autoDetectedCutoff, options.cutoffMonth)
+      : autoDetectedCutoff;
 
   return {
     valid: errors.length === 0,
@@ -281,9 +341,25 @@ export async function parseRealisasiXlsx(
   buffer: ArrayBuffer,
   options?: RealisasiParseOptions
 ): Promise<ImportParseResult> {
-  const inputMode: ImportInputMode = options?.inputMode ?? "MOVEMENT";
+  const datasetType: ImportDatasetType = options?.datasetType ?? "GL_MOVEMENT";
+  const inputMode: ImportInputMode =
+    options?.inputMode ?? (datasetType === "TB_CLOSING" ? "BALANCE" : "MOVEMENT");
   const unit: ImportUnit = options?.unit ?? "IDR";
   const unitMult = getUnitMultiplier(unit);
+
+  if (datasetType === "TB_CLOSING" && inputMode === "YTD") {
+    return {
+      valid: false,
+      rows: [],
+      errors: [
+        {
+          rowNumber: 0,
+          field: "inputMode",
+          message: "Dataset TB_CLOSING adalah saldo akhir (BALANCE), tidak boleh didiferensiasi sebagai YTD.",
+        },
+      ],
+    };
+  }
 
   if (buffer.byteLength > MAX_IMPORT_FILE_BYTES) {
     return {
@@ -397,7 +473,7 @@ export async function parseRealisasiXlsx(
     }
 
     const monthly =
-      inputMode === "YTD"
+      inputMode === "YTD" && datasetType !== "TB_CLOSING"
         ? convertYtdToMonthlyMovements(rawMonthly, options?.cutoffMonth)
         : rawMonthly;
 
@@ -414,7 +490,12 @@ export async function parseRealisasiXlsx(
     errors.push({ rowNumber: 2, field: "file", message: "Tidak ada baris data realisasi ditemukan." });
   }
 
-  const { detectedCutoffMonth, monthlyTotals } = computeDetectedCutoffAndTotals(rows);
+  const { detectedCutoffMonth: autoDetectedCutoff, monthlyTotals } =
+    computeDetectedCutoffAndTotals(rows);
+  const detectedCutoffMonth =
+    options?.cutoffMonth && options.cutoffMonth >= 1 && options.cutoffMonth <= 12
+      ? Math.max(autoDetectedCutoff, options.cutoffMonth)
+      : autoDetectedCutoff;
 
   return {
     valid: errors.length === 0,

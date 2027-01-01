@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { calculationEngineInputSchema } from "@/lib/auth/engineSchemas";
 import { runCalculationEngine } from "@/lib/engine/calculationEngine";
 import {
   buildExportFileName,
@@ -14,7 +15,7 @@ import {
 import type { CalculationEngineInput, UserRole } from "@/lib/types/finance";
 
 const exportRequestSchema = z.object({
-  engineInput: z.any(),
+  engineInput: calculationEngineInputSchema,
   sheets: z.array(z.string()).min(1),
   versionCode: z.string().optional(),
   actorRole: z.enum(["SPECTATOR", "ACCOUNTING", "ADMIN"]).optional(),

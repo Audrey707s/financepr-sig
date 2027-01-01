@@ -82,21 +82,44 @@ export interface CoaAccount {
   is_active?: boolean;
 }
 
+export interface AcceptedDatasets {
+  GL_MOVEMENT: boolean;
+  TB_CLOSING: boolean;
+  CF_MOVEMENT: boolean;
+}
+
+export interface BridgeEvidence {
+  cashBridgeDocumented?: boolean;
+  loanBridgeDocumented?: boolean;
+  strictFinalGate?: boolean;
+}
+
+export interface JournalBalanceSummary {
+  balanced: boolean;
+  maxMonthlyImbalanceRupiah: number;
+  eventCount: number;
+  imbalancedEvents: string[];
+}
+
 export interface FiscalScenario {
   id: string;
-  entity_code?: string; // Default: "SIA" (D01)
+  entity_code?: string; // Default: "SIA"
   name: string;
   year: number;
   type: ScenarioType;
-  cutoff_month: number; // 1..12
+  cutoff_month: number; // 0..12 (0 = belum ada realisasi aktual; 1..12 = bulan cut-off aktual)
   with_shl: boolean;
   status: ScenarioStatus;
   base_scenario_id: string | null;
+  baseline_version_id?: string | null; // Lineage ke versi Prognosa/RKAP final sebelumnya
+  actual_snapshot_id?: string | null; // Lineage ke snapshot aktual aktif
   assumption_version: number;
-  revision?: number; // Optimistic concurrency revision (Blueprint §4.3)
-  data_coverage?: DataCoverage; // FULL vs PARTIAL_LR_ONLY (D02)
-  funding_policy?: FundingPolicy; // D03 auto-SHL policy
-  operational_volume_ton?: number; // Sales volume driver in tons (D05 / §7.5)
+  revision?: number; // Optimistic concurrency revision
+  data_coverage?: DataCoverage; // FULL vs PARTIAL_LR_ONLY
+  accepted_datasets?: AcceptedDatasets;
+  bridge_evidence?: BridgeEvidence;
+  funding_policy?: FundingPolicy; // Auto-SHL policy
+  operational_volume_ton?: number; // Sales volume driver in tons
   budget_locked?: boolean;
   budget_source_label?: string | null;
   locked_actual_through_month?: number; // 0..12: bulan 1..n sudah terkunci permanen
@@ -138,6 +161,8 @@ export interface LineItem {
   cf_category?: string | null;
   module_ref?: string | null;
   linked_pl_item_id?: string | null;
+  activity_id?: string | null; // Canonical stable GL-to-Activity mapping ID
+  cash_timing_offsets?: number[]; // Length 12 generic cash timing adjustments in Full Rupiah
   monthly: number[]; // Length 12 (index 0 = Jan .. 11 = Des), Effective Full Rupiah
   monthly_types?: MonthlyValueType[]; // Length 12
   auto_monthly?: number[]; // Length 12: auto-computed values prior to manual override (D06)
@@ -451,6 +476,8 @@ export interface CalculationEngineOutput {
   balanceDiffMillions: number;
   isBalanced: boolean;
   fundingShortfallMonths: number[];
+  limitBreachMonths?: number[];
+  journalBalance?: JournalBalanceSummary;
   reconciliationIssues: ReconciliationIssue[];
   hasBlockers: boolean;
 }

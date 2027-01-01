@@ -66,7 +66,7 @@ export default function ExportPage() {
 
       const defaultName =
         type === "PROGNOSA"
-          ? `Prognosa_${targetScenario.year}_CutOff_${MONTH_FULL_NAMES[targetScenario.cutoff_month - 1]}.xlsx`
+          ? `Prognosa_${targetScenario.year}_CutOff_${targetScenario.cutoff_month <= 0 ? "0" : MONTH_FULL_NAMES[targetScenario.cutoff_month - 1]}.xlsx`
           : `RKAP_${targetScenario.year}.xlsx`;
 
       const fileName = res.headers.get("X-Export-Filename") ?? defaultName;
@@ -100,7 +100,9 @@ export default function ExportPage() {
   };
 
   const progFilePreview = `Prognosa_${progScenario.year}_CutOff_${
-    MONTH_FULL_NAMES[progScenario.cutoff_month - 1]
+    progScenario.cutoff_month <= 0
+      ? "0"
+      : MONTH_FULL_NAMES[progScenario.cutoff_month - 1]
   }.xlsx`;
   const rkapFilePreview = `RKAP_${rkapScenario.year}.xlsx`;
 

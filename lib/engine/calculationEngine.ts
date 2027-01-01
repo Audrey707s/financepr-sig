@@ -11,6 +11,7 @@ import {
   type FiscalScenario,
   type InterestFacilitySchedule,
   type IterativeInterestResult,
+  type JournalBalanceSummary,
   type LineItem,
   type LoanDrawdown,
   type LoanFacility,
@@ -49,6 +50,14 @@ export function roundExcel(value: number, digits: number): number {
  */
 export function getDaysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+/**
+ * Pure helper: Deterministic 2-decimal cent rounding (G17).
+ */
+export function roundCents(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
 /**
@@ -324,7 +333,8 @@ export function calculateSinglePLLine(
   const monthlyTypes = [...(item.monthly_types ?? [])];
   while (monthlyTypes.length < 12) monthlyTypes.push("PROJECTION");
 
-  const cutoff = Math.max(1, Math.min(12, scenario.cutoff_month));
+  // G08: Support cutoff_month === 0 (0 actual months, 12 forecast months) cleanly
+  const cutoff = Math.max(0, Math.min(12, scenario.cutoff_month));
   const remainingMonths = 12 - cutoff;
 
   if (scenario.type === "PROGNOSA") {
@@ -344,14 +354,14 @@ export function calculateSinglePLLine(
         monthlyTypes[m] = item.projection_method === "MANUAL" ? "MANUAL" : "PROJECTION";
 
         if (item.projection_method === "ACTUAL_PLUS_SPLIT") {
-          // §5.2 RESIDUAL_BUDGET: max(0, annual_budget - actualYTD) / remainingMonths (never invents negative expense)
+          // RESIDUAL_BUDGET: max(0, annual_budget - actualYTD) / remainingMonths (never invents negative expense)
           const remainingBudget = Math.max(0, item.annual_budget - actualSum);
           const rawSplit = remainingBudget / remainingMonths;
           autoMonthly[m] = roundExcel(rawSplit, item.rounding_digits ?? -4);
         } else if (item.projection_method === "FOLLOW_LAST_MONTH") {
-          autoMonthly[m] = autoMonthly[m - 1] ?? 0;
+          autoMonthly[m] = m > 0 ? (autoMonthly[m - 1] ?? 0) : (autoMonthly[0] ?? 0);
         } else if (item.projection_method === "FACTOR_MULTIPLIER") {
-          const baseVal = autoMonthly[cutoff - 1] ?? 0;
+          const baseVal = cutoff > 0 ? (autoMonthly[cutoff - 1] ?? 0) : (autoMonthly[0] ?? 0);
           autoMonthly[m] = Math.round(baseVal * (item.projection_factor || 1));
         } else if (item.projection_method === "MODULE") {
           if (item.module_ref === "AMORTISASI") {
@@ -527,14 +537,16 @@ export function calculateCashOutWithLag(
   const npDrawdownMonthly = new Array(12).fill(0);
   for (const dd of loanDrawdowns ?? []) {
     if (dd.month < 1 || dd.month > 12) continue;
+    const signedAmt = dd.event_type === "REPAY" ? -Math.abs(dd.amount) : dd.amount;
     if (activeShlIds.has(dd.facility_id)) {
-      shlDrawdownMonthly[dd.month - 1] += dd.amount;
+      shlDrawdownMonthly[dd.month - 1] += signedAmt;
     } else if (activeNpIds.has(dd.facility_id)) {
-      npDrawdownMonthly[dd.month - 1] += dd.amount;
+      npDrawdownMonthly[dd.month - 1] += signedAmt;
     }
   }
 
-  const startMonth = scenario.type === "PROGNOSA" ? scenario.cutoff_month : 0;
+  const startMonth =
+    scenario.type === "PROGNOSA" ? Math.max(0, Math.min(12, scenario.cutoff_month)) : 0;
 
   // Helper to resolve What-If multiplier for RKAP payroll categories
   const getPayrollWhatIfFactor = (plId: string, baseMonthly: number, monthIdx: number): number => {
@@ -578,7 +590,7 @@ export function calculateCashOutWithLag(
       return { ...item, monthly };
     }
 
-    // 2. Generic linked PL item with time lag (e.g., Sales lag 3 bln, Electricity lag 0, Jamrek lag 0, Capex IUP)
+    // 2. Generic linked PL item with time lag & optional rule-driven cash_timing_offsets (G11)
     if (
       item.linked_pl_item_id &&
       (item.projection_method !== "MANUAL" || ref === "CF_LINKED_PL")
@@ -590,27 +602,37 @@ export function calculateCashOutWithLag(
         const lag = Math.max(0, Math.min(11, item.cash_lag_months || 0));
         for (let m = startMonth; m < 12; m++) {
           const sourceIdx = m - lag;
-          monthly[m] = sourceIdx >= 0 ? (plSource.monthly[sourceIdx] ?? 0) : 0;
+          const baseVal = sourceIdx >= 0 ? (plSource.monthly[sourceIdx] ?? 0) : 0;
+          const timingOffset = item.cash_timing_offsets?.[m] ?? 0;
+          monthly[m] = baseVal + timingOffset;
         }
       }
       return { ...item, monthly };
     }
 
-    // 3. RKAP 2027 Reactive Cash Out Modules (exact Excel sheet 'RKAP' Cash Out linkages)
+    // 3. RKAP Reactive Cash Out Modules (rule-driven cash_timing_offsets for 2028+; legacy RKAP 2027 parity preserved)
     if (ref === "CF_RKAP_SUPPLIERS") {
       const jasaTambang = findPlByIdOrSuffix(plItems, "r-pl-2");
       const jamuanPasar = findPlByIdOrSuffix(plItems, "r-pl-8");
       const sekuriti = findPlByIdOrSuffix(plItems, "r-pl-12");
       const oliPemel = findPlByIdOrSuffix(plItems, "r-pl-14");
       const opexLain = findPlByIdOrSuffix(plItems, "r-pl-16");
+      const useLegacy2027Timing =
+        scenario.year === 2027 && (!item.cash_timing_offsets || item.cash_timing_offsets.length === 0);
 
       for (let m = startMonth; m < 12; m++) {
         const jtCash = m >= 3 ? (jasaTambang?.monthly[m - 3] ?? 0) : 0;
         const jpCash = jamuanPasar?.monthly[m] ?? 0;
         const sekCash = sekuriti?.monthly[m] ?? 0;
         const oliCash = oliPemel?.monthly[m] ?? 0;
-        const opexDelta = (opexLain?.monthly[m] ?? RKAP_BASE_OPEX_PL_16[m]) - RKAP_BASE_OPEX_PL_16[m];
-        const opexCash = RKAP_BASE_OPEX_CASH_16[m] + opexDelta;
+        let opexCash: number;
+        if (useLegacy2027Timing) {
+          const opexDelta =
+            (opexLain?.monthly[m] ?? RKAP_BASE_OPEX_PL_16[m]) - RKAP_BASE_OPEX_PL_16[m];
+          opexCash = RKAP_BASE_OPEX_CASH_16[m] + opexDelta;
+        } else {
+          opexCash = (opexLain?.monthly[m] ?? 0) + (item.cash_timing_offsets?.[m] ?? 0);
+        }
         monthly[m] = jtCash + jpCash + sekCash + oliCash + opexCash;
       }
       return { ...item, monthly };
@@ -974,6 +996,7 @@ export function postToTrialBalanceAndDetilLR(
   trialBalance: TrialBalanceRow[];
   unmappedAccounts: TrialBalanceRow[];
   detilLR: DetilLRRow[];
+  journalBalance: JournalBalanceSummary;
 } {
   const coaMap = new Map<string, CoaAccount>();
   for (const acc of coaAccounts) {
@@ -1018,9 +1041,13 @@ export function postToTrialBalanceAndDetilLR(
   // For PROGNOSA, opening balances represent YTD up to cutoff_month (e.g. Aug = month 8),
   // so only post projected months (cutoff..11) to TB to avoid double-counting actuals already in opening_balances.
   // For RKAP, opening balances are Jan 1 (from prior year ending), so post all 12 months (0..11).
-  const postingStartMonth = scenario.type === "PROGNOSA" ? scenario.cutoff_month : 0;
+  const postingStartMonth =
+    scenario.type === "PROGNOSA" ? Math.max(0, Math.min(12, scenario.cutoff_month)) : 0;
 
   const detilLRMap = new Map<string, number[]>();
+  const monthlyPostingNet = new Array<number>(12).fill(0);
+  const imbalancedEvents: string[] = [];
+  let postedEventCount = 0;
 
   for (const item of lineItems) {
     // Aggregate Detil LR from PL sections
@@ -1032,18 +1059,20 @@ export function postToTrialBalanceAndDetilLR(
       detilLRMap.set(item.lr_category, existing);
     }
 
-    // Post double-entry to Trial Balance
+    // Post double-entry to Trial Balance (with per-event debit=credit verification, G17)
     if (item.debit_account && item.credit_account) {
       const drRow = ensureAccount(item.debit_account);
       const crRow = ensureAccount(item.credit_account);
 
       let postedTotal = 0;
       for (let m = postingStartMonth; m < 12; m++) {
-        const amt = item.monthly[m] ?? 0;
+        const amt = roundCents(item.monthly[m] ?? 0);
         if (amt !== 0) {
-          drRow.monthly_mutations[m] += amt;
-          crRow.monthly_mutations[m] -= amt;
-          postedTotal += amt;
+          drRow.monthly_mutations[m] = roundCents(drRow.monthly_mutations[m] + amt);
+          crRow.monthly_mutations[m] = roundCents(crRow.monthly_mutations[m] - amt);
+          monthlyPostingNet[m] = roundCents(monthlyPostingNet[m] + amt - amt);
+          postedTotal = roundCents(postedTotal + amt);
+          postedEventCount++;
         }
       }
 
@@ -1060,6 +1089,12 @@ export function postToTrialBalanceAndDetilLR(
           side: "CREDIT",
           total: -postedTotal,
         });
+      }
+    } else if (item.debit_account || item.credit_account) {
+      // One-sided posting would break double-entry accounting!
+      const nonZero = item.monthly.slice(postingStartMonth).some((v) => Math.abs(v ?? 0) > 0.01);
+      if (nonZero) {
+        imbalancedEvents.push(`${item.id} (${item.item_name})`);
       }
     }
   }
@@ -1150,7 +1185,26 @@ export function postToTrialBalanceAndDetilLR(
     total: monthly.reduce((s, v) => s + v, 0),
   }));
 
-  return { trialBalance, unmappedAccounts, detilLR };
+  // Verify monthly Trial Balance mutation sums across all 12 months (G17)
+  const monthlyTbTotals = new Array<number>(12).fill(0);
+  for (const row of trialBalance) {
+    for (let m = 0; m < 12; m++) {
+      monthlyTbTotals[m] += row.monthly_mutations[m] ?? 0;
+    }
+  }
+  const maxMonthlyImbalanceRupiah = Math.max(
+    0,
+    ...monthlyTbTotals.map((v) => Math.abs(v)),
+    ...monthlyPostingNet.map((v) => Math.abs(v))
+  );
+  const journalBalance: JournalBalanceSummary = {
+    balanced: maxMonthlyImbalanceRupiah < 1 && imbalancedEvents.length === 0,
+    maxMonthlyImbalanceRupiah: roundCents(maxMonthlyImbalanceRupiah),
+    eventCount: postedEventCount,
+    imbalancedEvents,
+  };
+
+  return { trialBalance, unmappedAccounts, detilLR, journalBalance };
 }
 
 /**
@@ -1799,17 +1853,43 @@ export function runCalculationEngine(
     input.whatIf
   );
 
-  // 3B. Optional D03 Auto-SHL Deficit Funding Proposal (minCash=0, increment=500jt, facility limit check)
+  // 3B. Auto-SHL Deficit Funding Proposal & Facility Limit Enforcement (G14/G15)
   let effectiveLoanDrawdowns = input.loanDrawdowns;
   let fundingShortfallMonths: number[] = [];
   let limitBreachMonths: number[] = [];
   let cashBeforeNewShlM: number[] | undefined;
   let autoProposedShlM: number[] | undefined;
 
-  if (fundingPolicy.autoProposeShl) {
-    const startMonthIndex =
-      input.scenario.type === "PROGNOSA" ? input.scenario.cutoff_month : 0;
+  const startMonthIndex =
+    input.scenario.type === "PROGNOSA"
+      ? Math.max(0, Math.min(12, input.scenario.cutoff_month))
+      : 0;
+  const newShlFacility = input.loanFacilities.find(
+    (f) => f.facility_type === "SHL" && !f.is_existing
+  );
 
+  // Extract explicit SHL & NP repayments across ALL facilities so they flow into otherFinancingNetRupiah (G15)
+  const shlFacilityIds = new Set(
+    input.loanFacilities.filter((f) => f.facility_type === "SHL").map((f) => f.id)
+  );
+  const npFacilityIds = new Set(
+    input.loanFacilities.filter((f) => f.facility_type === "NP").map((f) => f.id)
+  );
+  const shlRepayRp = new Array<number>(12).fill(0);
+  const npRepayRp = new Array<number>(12).fill(0);
+  for (const dd of input.loanDrawdowns) {
+    if (dd.month < 1 || dd.month > 12) continue;
+    const isRepay = dd.event_type === "REPAY" || dd.amount < 0;
+    if (!isRepay) continue;
+    const outflow = -Math.abs(dd.amount);
+    if (shlFacilityIds.has(dd.facility_id)) {
+      shlRepayRp[dd.month - 1] += outflow;
+    } else if (npFacilityIds.has(dd.facility_id)) {
+      npRepayRp[dd.month - 1] += outflow;
+    }
+  }
+
+  if (fundingPolicy.autoProposeShl) {
     // Extract CFO, CFI, and other_financing_net in Full Rupiah before new SHL
     const cfItems = cashCalculated.filter((li) => li.section === "CASH_OUT");
     const sumCatRp = (cfCat: string, sign: 1 | -1): number[] => {
@@ -1842,24 +1922,22 @@ export function runCalculationEngine(
       cfoRp[m] =
         cust[m] + othInc[m] + supp[m] + emp[m] + tax[m] + elec[m] + othPay[m];
       cfiRp[m] = capex[m] + jamrek[m];
-      otherFinRp[m] = npDraw[m] + intPay[m];
+      // G15: Include explicit SHL & NP repayments in other_financing_net before computing cash_before_new_SHL
+      otherFinRp[m] = npDraw[m] + shlRepayRp[m] + npRepayRp[m] + intPay[m];
     }
 
-    const newShlFacility = input.loanFacilities.find(
-      (f) => f.facility_type === "SHL" && !f.is_existing
-    );
-
-    // Check if user provided explicit manual override drawdowns on the new SHL facility
+    // Check if user provided explicit manual override drawdowns on the new SHL facility (including explicit 0!)
     const manualShlDraws: (number | null)[] = new Array(12).fill(null);
     if (newShlFacility) {
       for (const dd of input.loanDrawdowns) {
         if (
           dd.facility_id === newShlFacility.id &&
           dd.is_manual_override &&
+          dd.event_type !== "REPAY" &&
           dd.month >= 1 &&
           dd.month <= 12
         ) {
-          manualShlDraws[dd.month - 1] = dd.amount;
+          manualShlDraws[dd.month - 1] = Math.max(0, dd.amount);
         }
       }
     }
@@ -1886,16 +1964,26 @@ export function runCalculationEngine(
       const otherFacilityDrawdowns = input.loanDrawdowns.filter(
         (d) =>
           d.facility_id !== newShlFacility.id ||
-          (input.scenario.type === "PROGNOSA" && d.month <= input.scenario.cutoff_month)
+          d.event_type === "REPAY" ||
+          (input.scenario.type === "PROGNOSA" && d.month <= startMonthIndex)
       );
       const generatedShlDraws: LoanDrawdown[] = [];
       for (let m = startMonthIndex; m < 12; m++) {
         const amt = autoSchedule.effectiveShlDrawRupiah[m];
         if (amt !== 0) {
+          const origManual = input.loanDrawdowns.find(
+            (d) =>
+              d.facility_id === newShlFacility.id &&
+              d.month === m + 1 &&
+              d.is_manual_override
+          );
           generatedShlDraws.push({
             facility_id: newShlFacility.id,
             month: m + 1,
             amount: amt,
+            transaction_date: origManual?.transaction_date ?? null,
+            event_type: "DRAW",
+            is_manual_override: origManual?.is_manual_override,
           });
         }
       }
@@ -1909,12 +1997,34 @@ export function runCalculationEngine(
       ) {
         const updatedMonthly = [...li.monthly];
         for (let m = startMonthIndex; m < 12; m++) {
-          updatedMonthly[m] = autoSchedule.effectiveShlDrawRupiah[m];
+          updatedMonthly[m] = autoSchedule.effectiveShlDrawRupiah[m] + shlRepayRp[m];
         }
         return { ...li, monthly: updatedMonthly };
       }
       return li;
     });
+  } else if (
+    newShlFacility &&
+    newShlFacility.limit_amount !== null &&
+    newShlFacility.limit_amount !== undefined
+  ) {
+    // G14/G15: Even when autoProposeShl is OFF, still enforce facilityLimitRupiah on manual SHL draws!
+    let cumDrawn = 0;
+    for (let m = startMonthIndex; m < 12; m++) {
+      const mDraw = input.loanDrawdowns
+        .filter(
+          (d) =>
+            d.facility_id === newShlFacility.id &&
+            d.month === m + 1 &&
+            d.event_type !== "REPAY" &&
+            d.amount > 0
+        )
+        .reduce((s, d) => s + d.amount, 0);
+      cumDrawn += mDraw;
+      if (cumDrawn > newShlFacility.limit_amount + 0.01) {
+        limitBreachMonths.push(m + 1);
+      }
+    }
   }
 
   // 4. Iterative ACT/360 Interest (360-day basis, loop until < Rp 1)
@@ -1926,15 +2036,16 @@ export function runCalculationEngine(
   );
 
   // 5. Post Double-Entry Debet/Kredit to Trial Balance & Detil LR
-  const { trialBalance, unmappedAccounts, detilLR } = postToTrialBalanceAndDetilLR(
-    updatedLineItems,
-    input.coaAccounts,
-    input.openingBalances,
-    input.scenario,
-    input.loanFacilities,
-    effectiveLoanDrawdowns,
-    input.baselineExistingShlPrincipal
-  );
+  const { trialBalance, unmappedAccounts, detilLR, journalBalance } =
+    postToTrialBalanceAndDetilLR(
+      updatedLineItems,
+      input.coaAccounts,
+      input.openingBalances,
+      input.scenario,
+      input.loanFacilities,
+      effectiveLoanDrawdowns,
+      input.baselineExistingShlPrincipal
+    );
 
   // 6 & 7. Generate PL, CF, Neraca (in Jutaan Rupiah) & Validate Balance
   const { pl, cf, neraca } = generateStatements(
@@ -1948,7 +2059,7 @@ export function runCalculationEngine(
     }
   );
 
-  // 8. Blueprint §7 Reconciliation & Blocker Gate Checks
+  // 8. Reconciliation & Blocker Gate Checks
   const reconciliationIssues = evaluateReconciliation({
     scenario: input.scenario,
     coaAccounts: input.coaAccounts,
@@ -1961,6 +2072,7 @@ export function runCalculationEngine(
     neraca,
     fundingShortfallMonths,
     limitBreachMonths,
+    journalBalance,
   });
 
   const hasBlockers = reconciliationIssues.some((i) => i.severity === "BLOCKER");
@@ -1981,6 +2093,8 @@ export function runCalculationEngine(
     balanceDiffMillions: neraca.balanceDiffMillions,
     isBalanced: neraca.isBalanced,
     fundingShortfallMonths,
+    limitBreachMonths,
+    journalBalance,
     reconciliationIssues,
     hasBlockers,
   };

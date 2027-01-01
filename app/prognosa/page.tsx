@@ -268,7 +268,7 @@ export default function PrognosaPage() {
       }
       const fileName =
         res.headers.get("X-Export-Filename") ??
-        `Prognosa_${activeScenario.year}_CutOff_${MONTH_FULL_NAMES[activeScenario.cutoff_month - 1]}.xlsx`;
+        `Prognosa_${activeScenario.year}_CutOff_${activeScenario.cutoff_month <= 0 ? "0" : MONTH_FULL_NAMES[activeScenario.cutoff_month - 1]}.xlsx`;
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -555,6 +555,7 @@ export default function PrognosaPage() {
               onChange={(e) => updateCutoffMonth(Number(e.target.value))}
               className="text-sm font-semibold text-[#0F4C3A] bg-[#EEF6F3] border border-[#C6DED4] rounded-lg px-3 py-1.5 disabled:opacity-60"
             >
+              <option value={0}>0 — Belum Ada Realisasi</option>
               {MONTH_FULL_NAMES.map((name, idx) => (
                 <option key={name} value={idx + 1}>
                   {idx + 1} — {name}
@@ -757,7 +758,15 @@ export default function PrognosaPage() {
                 <div className="rounded-xl bg-[#FEF7E6] border border-[#F3D99B] p-3 text-xs text-[#7A5200] flex flex-wrap items-center justify-between gap-2">
                   <span>
                     Cut-off saat ini masih di{" "}
-                    <strong>{MONTH_FULL_NAMES[activeScenario.cutoff_month - 1]}</strong> (sudah terkunci).
+                    <strong>
+                      {activeScenario.cutoff_month <= 0
+                        ? "0 (Belum Ada Realisasi)"
+                        : MONTH_FULL_NAMES[activeScenario.cutoff_month - 1]}
+                    </strong>{" "}
+                    {activeScenario.cutoff_month <= 0
+                      ? "(majukan ke Januari untuk impor)"
+                      : "(sudah terkunci)"}
+                    .
                   </span>
                   <button
                     type="button"
