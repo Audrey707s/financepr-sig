@@ -6,6 +6,8 @@ import {
 } from "@/lib/supabase/server";
 import type { UserRole } from "@/lib/types/finance";
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * GET /api/drafts/[id] — Load authoritative server-persisted scenario draft state (G01)
  */
@@ -15,8 +17,11 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
-    if (!id || id.length > 120) {
-      return NextResponse.json({ error: "ID skenario tidak valid.", code: "INVALID_ID" }, { status: 400 });
+    if (!id || !UUID_REGEX.test(id)) {
+      return NextResponse.json(
+        { error: "ID skenario tidak valid (wajib format UUID).", code: "INVALID_ID" },
+        { status: 400 }
+      );
     }
 
     if (!isServerSupabaseConfigured()) {
@@ -89,8 +94,11 @@ export async function PUT(
 ) {
   try {
     const { id } = await context.params;
-    if (!id || id.length > 120) {
-      return NextResponse.json({ error: "ID skenario tidak valid.", code: "INVALID_ID" }, { status: 400 });
+    if (!id || !UUID_REGEX.test(id)) {
+      return NextResponse.json(
+        { error: "ID skenario tidak valid (wajib format UUID).", code: "INVALID_ID" },
+        { status: 400 }
+      );
     }
 
     const body = await request.json();
